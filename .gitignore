@@ -1,0 +1,6 @@
+# Raw Kaggle files (121 MB) are downloaded and hash-checked by src/download_data.py
+data/raw/
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+.DS_Store
