@@ -203,6 +203,12 @@ SELECT COUNT(*)                                                   AS orders,
 FROM o JOIN customers c USING (customer_id) LEFT JOIN gmv g USING (order_id)
 """).df().T.rename(columns={0: "value"})
 base'''),
+    ("code", '''\
+con.sql("""
+SELECT COUNT(DISTINCT category) AS categories,
+       COUNT(DISTINCT category) FILTER (WHERE category <> 'unknown') AS named_categories,
+       COUNT(*) FILTER (WHERE category = 'unknown') AS products_unknown
+FROM products""").df()'''),
     ("md", """\
 These are the baseline numbers the rest of the week builds on. Tomorrow (EDA) breaks them down by month,
 state, category and seller, and starts testing the main hypothesis: **late delivery is what drives
