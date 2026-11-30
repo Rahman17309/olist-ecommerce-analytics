@@ -1,0 +1,33 @@
+rule_id,table,rule,rows_affected,action
+R01,orders,"Parse 5 timestamp columns (local Brazil time, no tz in source)",99441,typed
+R02,orders,Handed to carrier before the order was placed,166,"carrier date set to null, row flagged"
+R03,orders,Delivered to customer before hand-off to carrier,23,flagged (delivery date kept: it drives the customer experience)
+R04,orders,Status 'delivered' but no delivery date,8,"flagged, excluded from delivery-time metrics"
+R05,orders,Delivery date present but status is not 'delivered',6,flagged (status kept as exported)
+R06,orders,Outside analysis window Jan 2017-Aug 2018 (partial months),349,"in_window = False (kept, excluded from trends)"
+R07,orders,"Derive delivery_days, promised_days, days_late, is_late",96476,derived for delivered orders with a date
+R08,order_items,"Type ids, prices (BRL) and shipping limit date",112650,typed
+R09,order_items,Zero freight (free-shipping promotions),383,"kept, valid business case"
+R10,orders,Orders with no line items (mostly 'unavailable' / 'canceled'),775,kept; they carry no GMV
+R11,payments,"Type sequence, installments and value (BRL)",103886,typed
+R12,payments,0 installments (a payment is at least 1 installment),2,set to 1
+R13,payments,payment_type 'not_defined' (all R$0.00),3,kept as 'not_defined'
+R14,payments,R$0.00 voucher rows,6,kept (fully used vouchers)
+R15,orders,Order with no payment record,1,"kept, flagged via payment_gap"
+R16,orders,Paid more than items+freight by > R$1 (card instalment interest),232,flagged; GMV uses item prices
+R17,orders,Paid less than items+freight by > R$1 (discounts / partial vouchers),17,flagged; GMV uses item prices
+R18,reviews,Type score and timestamps,99224,typed
+R19,reviews,Rows whose review_id is shared with another order (one survey for a multi-order basket),1603,"kept; key is (review_id, order_id)"
+R20,reviews,Orders with more than one review,547,order-level table keeps the latest answered review
+R21,orders,Orders with no review,768,kept; review metrics use reviewed orders
+R22,products,Rename misspelt source columns (*_lenght -> *_length),2,renamed columns
+R23,products,Weight of 0 g (physically impossible),4,set to null
+R24,products,Missing dimensions,2,kept as null
+R25,products,Missing category,610,set to 'sem_categoria' / 'unknown'
+R26,products,Category missing from Olist's translation file (2 categories),13,translated manually
+R27,customers,"City names: lower-case, accents and extra spaces removed",226,normalised
+R28,sellers,"City names: lower-case, accents and extra spaces removed",12,normalised
+R29,customers,"customer_id is per order; customer_unique_id is the person (96,096 people, 99,441 ids)",3345,documented; repeat analysis uses unique id
+R30,geolocation,Exact duplicate rows,261831,dropped (no information)
+R31,geolocation,Coordinates outside Brazil's bounding box,27,quarantined
+R32,geolocation,Collapse to one point per 5-digit zip prefix (median lat/lng),19011,zip-level table

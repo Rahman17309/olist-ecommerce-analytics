@@ -1,0 +1,24 @@
+check,passed
+orders: order_id unique,True
+orders: row count = raw,True
+"order_items: (order_id, order_item_id) unique",True
+order_items: row count = raw,True
+order_items -> orders: every order_id exists,True
+order_items -> products: every product_id exists,True
+order_items -> sellers: every seller_id exists,True
+orders -> customers: every customer_id exists,True
+customers: customer_id unique,True
+payments -> orders: every order_id exists,True
+reviews -> orders: every order_id exists,True
+"reviews: (review_id, order_id) unique",True
+reviews: score in 1..5,True
+order_items: price > 0,True
+order_items: freight >= 0,True
+payments: value >= 0,True
+payments: installments >= 1,True
+orders: no carrier hand-off before purchase,True
+orders: no delivery before purchase,True
+orders: every purchase timestamp parsed,True
+products: every product has an English category,True
+products: product_id unique,True
+sellers: seller_id unique,True
