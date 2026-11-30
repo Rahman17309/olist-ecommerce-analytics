@@ -115,7 +115,8 @@ def clean_orders(log: DQLog) -> pd.DataFrame:
     # The promise is a date (00:00), so an order is late if it arrives on a later calendar day.
     df["days_late"] = ((df["order_delivered_customer_date"].dt.normalize()
                         - df["order_estimated_delivery_date"].dt.normalize()).dt.days).where(has)
-    df["is_late"] = (df["days_late"] > 0).where(has)
+    df["is_late"] = (df["days_late"] > 0).astype("boolean")
+    df.loc[~has, "is_late"] = pd.NA
     log.add("orders", "Derive delivery_days, promised_days, days_late, is_late", has.sum(),
             "derived for delivered orders with a date")
     df["purchase_month"] = df["order_purchase_timestamp"].dt.to_period("M").dt.to_timestamp()
