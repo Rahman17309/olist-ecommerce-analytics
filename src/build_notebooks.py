@@ -302,6 +302,233 @@ ax.set_xlabel("GMV, R$ thousand (Jan 2017 – Aug 2018)")
 ax.set_title(f"Top 15 of {len(cat)} categories by GMV — {n80} categories make 80% of it",
              loc="left", color=INK)
 fig.tight_layout(); fig.savefig(IMG / "02_category_gmv.png"); plt.show()'''),
+    ("md", """\
+**Reading:** Jan–Aug 2018 had 135% more orders than Jan–Aug 2017 and 138% more GMV, while average order
+value stayed flat (R$137 in both periods). Growth was volume: more customers and sellers, not bigger
+baskets. November 2017 (Black Friday) is the single biggest month. Order volume has been flat since
+January 2018 — the YoY rate falls from +809% to +50% because the base caught up, not because demand fell."""),
+    ("md", "## 3. Delivery: how often is the promise broken, and where?"),
+    ("code", '''\
+late_m = con.sql("""
+SELECT purchase_month AS month,
+       COUNT(*)                                              AS delivered,
+       ROUND(100.0 * AVG(CASE WHEN is_late THEN 1 ELSE 0 END), 2) AS late_pct,
+       ROUND(MEDIAN(delivery_days), 1)                       AS median_days,
+       ROUND(MEDIAN(promised_days), 1)                       AS median_promised_days
+FROM orders WHERE in_window AND is_late IS NOT NULL
+GROUP BY 1 ORDER BY 1
+""").df()
+late_m'''),
+    ("code", '''\
+fig, ax = plt.subplots(figsize=(10, 3.8))
+ax.bar(late_m["month"], late_m["late_pct"], width=25,
+       color=[BAD if v >= 10 else ACCENT for v in late_m["late_pct"]])
+ax.yaxis.set_major_locator(mtick.MultipleLocator(5))
+ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+ax2 = ax.twinx(); ax2.plot(late_m["month"], late_m["median_days"], color=INK, marker="o", ms=3)
+ax2.set_ylabel("median delivery days", color=INK); ax2.set_ylim(0, late_m["median_days"].max() * 1.4)
+ax2.spines["top"].set_visible(False); ax2.grid(False)
+ax.set_ylabel("% delivered after promised date")
+worst = late_m.nlargest(3, "late_pct")
+ax.set_title("Late-delivery rate by purchase month (red ≥ 10%) — line: median delivery days",
+             loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "02_late_rate_by_month.png"); plt.show()
+print("worst months:", ", ".join(f"{m:%b %Y} {v:.1f}%" for m, v in zip(worst.month, worst.late_pct)))'''),
+    ("md", """\
+**Reading:** lateness is not steady — it spikes in Nov 2017 (Black Friday) and again in Feb–Mar 2018,
+when median delivery time also peaked. From April 2018 delivery got faster and lateness fell back, so the
+problem is capacity at peaks, not a permanent level."""),
+    ("code", '''\
+state = con.sql("""
+WITH d AS (
+    SELECT c.customer_state AS state, o.is_late, o.delivery_days, o.promised_days
+    FROM orders o JOIN customers c USING (customer_id)
+    WHERE o.in_window AND o.is_late IS NOT NULL
+)
+SELECT state, COUNT(*) AS delivered,
+       ROUND(100.0 * AVG(CASE WHEN is_late THEN 1 ELSE 0 END), 2) AS late_pct,
+       ROUND(MEDIAN(delivery_days), 1) AS median_days,
+       ROUND(MEDIAN(promised_days), 1) AS median_promised_days,
+       -- share of ALL delivered orders (a window here would only see the states left after HAVING)
+       ROUND(100.0 * COUNT(*) / (SELECT COUNT(*) FROM d), 2) AS share_of_orders_pct
+FROM d GROUP BY 1 HAVING COUNT(*) >= 500 ORDER BY late_pct DESC
+""").df()
+overall_late = con.sql("""SELECT 100.0 * AVG(CASE WHEN is_late THEN 1 ELSE 0 END) AS v
+    FROM orders WHERE in_window AND is_late IS NOT NULL""").df()["v"].iloc[0]
+sp_sellers = con.sql("""SELECT 100.0 * AVG(CASE WHEN seller_state = 'SP' THEN 1 ELSE 0 END) AS v
+    FROM sellers""").df()["v"].iloc[0]
+print(f"overall late rate {overall_late:.2f}%; {len(state)} states with ≥ 500 delivered orders; "
+      f"{sp_sellers:.1f}% of sellers are based in SP")
+state'''),
+    ("code", '''\
+s = state.sort_values("late_pct")
+fig, ax = plt.subplots(figsize=(10, 5))
+ax.barh(s["state"], s["late_pct"], color=[BAD if v > 1.5 * overall_late else ACCENT
+                                          for v in s["late_pct"]])
+ax.axvline(overall_late, color=INK, ls="--", lw=1)
+ax.text(overall_late + .2, len(s) - .4, f"all states {overall_late:.1f}%", fontsize=8, color=INK)
+for y, (v, d) in enumerate(zip(s["late_pct"], s["delivered"])):
+    ax.text(v + .2, y, f"{v:.1f}%  (n={d:,})", va="center", fontsize=8, color=INK)
+ax.xaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+ax.set_xlim(0, s["late_pct"].max() * 1.3)
+ax.set_title("Late-delivery rate by customer state (≥ 500 delivered orders) — red: > 1.5× average",
+             loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "02_late_rate_by_state.png"); plt.show()'''),
+    ("md", """\
+**Reading:** lateness is geographic. São Paulo (SP), which takes 42% of delivered orders and hosts 60% of sellers,
+has a 4.5% late rate; the North-East states (MA, CE, BA, PB) and Rio (RJ) are 2–4× worse. RJ matters most
+in volume: 12,310 delivered orders at 12.1% late. Distant states already get longer promises (median
+30 days for MA vs 19 for SP) and are still late more often, so the promise is not compensating enough."""),
+    ("md", "## 4. Satisfaction: what does a late delivery do to the review?"),
+    ("code", '''\
+dist = con.sql("""
+SELECT review_score, COUNT(*) AS reviews,
+       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS pct
+FROM order_reviews r JOIN orders o USING (order_id) WHERE o.in_window
+GROUP BY 1 ORDER BY 1
+""").df()
+dist'''),
+    ("code", '''\
+by_late = con.sql("""
+WITH d AS (
+    SELECT r.review_score, r.has_comment,
+           CASE WHEN o.days_late <= 0  THEN '0 · on time'
+                WHEN o.days_late <= 3  THEN '1 · 1–3 days late'
+                WHEN o.days_late <= 7  THEN '2 · 4–7 days late'
+                WHEN o.days_late <= 14 THEN '3 · 8–14 days late'
+                ELSE                        '4 · 15+ days late' END AS bucket
+    FROM orders o JOIN order_reviews r USING (order_id)
+    WHERE o.in_window AND o.is_late IS NOT NULL
+)
+SELECT bucket, COUNT(*) AS reviews,
+       ROUND(AVG(review_score), 2)                                     AS avg_score,
+       ROUND(100.0 * AVG(CASE WHEN review_score = 1 THEN 1 ELSE 0 END), 1) AS one_star_pct,
+       ROUND(100.0 * AVG(CASE WHEN review_score = 5 THEN 1 ELSE 0 END), 1) AS five_star_pct,
+       ROUND(100.0 * AVG(CASE WHEN has_comment THEN 1 ELSE 0 END), 1)   AS with_comment_pct
+FROM d GROUP BY 1 ORDER BY 1
+""").df()
+by_late'''),
+    ("code", '''\
+fig, ax = plt.subplots(1, 2, figsize=(12, 3.9))
+labels = by_late["bucket"].str.slice(4)
+ax[0].bar(labels, by_late["avg_score"], color=[ACCENT] + [BAD] * (len(by_late) - 1))
+ax[0].set_ylim(1, 5); ax[0].set_title("Average review score (1–5)", loc="left", color=INK)
+ax[1].bar(labels, by_late["one_star_pct"], color=[ACCENT] + [BAD] * (len(by_late) - 1))
+ax[1].yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+ax[1].set_title("Share of 1-star reviews", loc="left", color=INK)
+for a, col, fmt in [(ax[0], "avg_score", "{:.2f}"), (ax[1], "one_star_pct", "{:.1f}%")]:
+    for x, v in enumerate(by_late[col]):
+        a.text(x, v, fmt.format(v), ha="center", va="bottom", fontsize=9, color=INK)
+    a.tick_params(axis="x", labelsize=8, rotation=15)
+fig.suptitle("Late deliveries turn 5-star customers into 1-star customers", x=.01, ha="left",
+             fontweight="bold", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "02_review_by_lateness.png"); plt.show()'''),
+    ("md", """\
+**Reading:** the drop is steep and immediate. On-time orders average 4.29 stars with 6.6% 1-star
+reviews; even 1–3 days late cuts the average by a full star and quadruples the 1-star share, and beyond
+a week roughly 7 in 10 reviews are 1-star. Late customers also write comments more often."""),
+    ("code", '''\
+# How much of all 1-star reviews come from late orders? (descriptive, not causal yet)
+share = con.sql("""
+SELECT ROUND(100.0 * AVG(CASE WHEN o.is_late THEN 1 ELSE 0 END), 2)          AS late_share_of_all_pct,
+       ROUND(100.0 * AVG(CASE WHEN o.is_late THEN 1 ELSE 0 END)
+             FILTER (WHERE r.review_score = 1), 2)                            AS late_share_of_1star_pct
+FROM orders o JOIN order_reviews r USING (order_id)
+WHERE o.in_window AND o.is_late IS NOT NULL
+""").df()
+share'''),
+    ("md", """\
+Late orders are 6.68% of reviewed deliveries but 36.82% of all 1-star reviews. This is descriptive:
+late orders may also differ in category, region or seller, which Thursday's analysis controls for."""),
+    ("md", "## 5. Sellers: how concentrated is GMV?"),
+    ("code", '''\
+import numpy as np
+sel = con.sql("""
+SELECT seller_id, SUM(price) AS gmv, COUNT(DISTINCT order_id) AS orders
+FROM order_items i JOIN orders o USING (order_id) WHERE o.in_window GROUP BY 1
+""").df().sort_values("gmv", ascending=False).reset_index(drop=True)
+cum = sel["gmv"].cumsum() / sel["gmv"].sum()
+n = len(sel)
+top1, top10 = cum.iloc[int(np.ceil(n * .01)) - 1], cum.iloc[int(np.ceil(n * .10)) - 1]
+x = np.sort(sel["gmv"].to_numpy())
+gini = (2 * np.arange(1, n + 1) - n - 1).dot(x) / (n * x.sum())
+small = (sel["orders"] < 10).mean()
+print(f"{n:,} active sellers · top 1% → {top1:.1%} of GMV · top 10% → {top10:.1%} · "
+      f"Gini {gini:.3f} · {small:.1%} of sellers have < 10 orders")'''),
+    ("code", '''\
+asc = sel["gmv"].sort_values().to_numpy()
+lor = np.insert(asc.cumsum() / asc.sum(), 0, 0)
+fig, ax = plt.subplots(figsize=(5.5, 5))
+ax.plot(np.linspace(0, 1, n + 1), lor, color=ACCENT, lw=2, label="sellers")
+ax.plot([0, 1], [0, 1], color=MUTED, ls="--", lw=1, label="perfect equality")
+ax.fill_between(np.linspace(0, 1, n + 1), lor, np.linspace(0, 1, n + 1), color=ACCENT, alpha=.08)
+ax.xaxis.set_major_formatter(mtick.PercentFormatter(1)); ax.yaxis.set_major_formatter(mtick.PercentFormatter(1))
+ax.set_xlabel("share of sellers (smallest → largest)"); ax.set_ylabel("share of GMV")
+ax.set_title(f"Seller GMV is concentrated — Gini {gini:.2f}\\ntop 10% of sellers = {top10:.0%} of GMV",
+             loc="left", color=INK)
+ax.legend(frameon=False, loc="upper left")
+fig.tight_layout(); fig.savefig(IMG / "02_seller_lorenz.png"); plt.show()'''),
+    ("md", """\
+**Reading:** a long tail — most sellers are small, and the top 10% carry two-thirds of GMV. That makes a
+seller scorecard practical: a few hundred sellers decide most of the customer experience."""),
+    ("md", "## 6. Retention: do customers come back?"),
+    ("code", '''\
+rep = con.sql("""
+WITH p AS (
+    SELECT c.customer_unique_id, COUNT(DISTINCT o.order_id) AS n_orders
+    FROM orders o JOIN customers c USING (customer_id)
+    WHERE o.in_window AND o.order_status <> 'canceled' GROUP BY 1
+)
+SELECT COUNT(*) AS customers,
+       COUNT(*) FILTER (WHERE n_orders >= 2) AS repeat_customers,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE n_orders >= 2) / COUNT(*), 2) AS repeat_pct,
+       MAX(n_orders) AS max_orders
+FROM p
+""").df()
+rep'''),
+    ("md", """\
+**Reading:** about 3 in 100 customers ordered more than once (canceled orders excluded). Olist is close to
+a one-purchase business, so the first delivery is effectively the whole relationship — another reason
+lateness matters. Wednesday's cohort query checks whether a late first order lowers this further."""),
+    ("md", "## 7. How customers pay"),
+    ("code", '''\
+con.sql("""
+WITH p AS (
+    SELECT payment_type, COUNT(DISTINCT order_id) AS orders, SUM(payment_value) AS value,
+           AVG(payment_installments) AS avg_inst
+    FROM payments JOIN orders USING (order_id) WHERE in_window GROUP BY 1
+)
+SELECT payment_type, orders, ROUND(100.0 * value / SUM(value) OVER (), 1) AS value_share_pct,
+       ROUND(avg_inst, 1) AS avg_installments
+FROM p ORDER BY value DESC
+""").df()'''),
+    ("md", "## 8. First findings — and what the rest of the week tests"),
+    ("code", '''\
+on_time, worst_b = by_late.iloc[0], by_late.iloc[-1]
+late_all = by_late.iloc[1:]
+late_avg = (late_all["avg_score"] * late_all["reviews"]).sum() / late_all["reviews"].sum()
+late_1s = (late_all["one_star_pct"] * late_all["reviews"]).sum() / late_all["reviews"].sum()
+findings = pd.DataFrame([
+    ("Growth", f"Jan–Aug 2018 orders +{ytd.loc['growth %','orders']:.0f}% YoY, GMV "
+               f"+{ytd.loc['growth %','gmv_brl_m']:.0f}%, AOV flat at R${ytd.loc[2018,'aov_brl']:.0f}"),
+    ("Mix", f"{n80} of {len(cat)} categories make 80% of GMV; health_beauty and watches_gifts lead"),
+    ("Delivery", f"{overall_late:.2f}% of delivered orders late; worst state "
+                 f"{state.iloc[0].state} at {state.iloc[0].late_pct:.1f}%"),
+    ("Satisfaction", f"on time: {on_time.avg_score:.2f} avg, {on_time.one_star_pct:.1f}% 1-star · "
+                     f"late: {late_avg:.2f} avg, {late_1s:.1f}% 1-star · "
+                     f"15+ days late: {worst_b.one_star_pct:.1f}% 1-star"),
+    ("Sellers", f"top 10% of {n:,} sellers = {top10:.1%} of GMV (Gini {gini:.2f})"),
+    ("Retention", f"only {rep.repeat_pct[0]:.2f}% of customers ordered twice"),
+], columns=["area", "finding"])
+with pd.option_context("display.max_colwidth", 200):
+    display(findings)'''),
+    ("md", """\
+**Next:**
+- **Wed (SQL):** seller scorecard (late rate, review score, GMV rank with window functions), the delivery
+  funnel (purchase → approval → carrier → customer) to see *which leg* causes lateness, and cohorts.
+- **Thu (statistics):** is the late-delivery effect on reviews real once category, state, seller and
+  basket size are controlled for? Test it properly (difference with confidence intervals, a regression with
+  controls), rather than reading it off this chart."""),
 ]
 
 
