@@ -1,6 +1,6 @@
 """Write the analysis notebooks from source cells, so they are diff-able and rebuildable.
 
-Run:  python src/build_notebooks.py   (then python src/run_notebooks.py to execute them)
+Run:  python src/build_notebooks.py [name-filter]   (then python src/run_notebooks.py to execute them)
 """
 from __future__ import annotations
 
@@ -215,6 +215,95 @@ state, category and seller, and starts testing the main hypothesis: **late deliv
 1-star reviews.**"""),
 ]
 
+# ---------------------------------------------------------------- 02 · EDA
+NB02 = [
+    ("md", """\
+# 02 · Exploratory analysis: growth, mix, delivery and reviews
+
+**Question for this notebook:** what does the marketplace look like across the analysis window
+(Jan 2017 – Aug 2018), and where should the deeper work (SQL, statistics) focus?
+
+Each section answers one of the five business questions from the README with a first, descriptive
+look. Every number quoted in the markdown is printed by the cell above it.
+
+Conventions: in-window orders only; GMV = Σ item price (freight separate); people are counted on
+`customer_unique_id`; lateness = delivered after the date promised at checkout."""),
+    ("code", SETUP),
+    ("md", "## 1. Growth: orders, GMV and average order value by month"),
+    ("code", '''\
+monthly = con.sql("""
+WITH g AS (SELECT order_id, SUM(price) AS gmv FROM order_items GROUP BY 1),
+m AS (
+    SELECT purchase_month AS month, COUNT(*) AS orders,
+           SUM(g.gmv) AS gmv, AVG(g.gmv) AS aov
+    FROM orders o LEFT JOIN g USING (order_id)
+    WHERE in_window GROUP BY 1
+)
+SELECT month, orders, ROUND(gmv / 1e3, 1) AS gmv_brl_k, ROUND(aov, 2) AS aov_brl,
+       ROUND(100.0 * orders / LAG(orders, 12) OVER (ORDER BY month) - 100, 1) AS orders_yoy_pct,
+       ROUND(AVG(orders) OVER (ORDER BY month ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 0)
+                                                                       AS orders_3m_avg
+FROM m ORDER BY month
+""").df()
+monthly'''),
+    ("code", '''\
+ytd = con.sql("""
+WITH g AS (SELECT order_id, SUM(price) AS gmv FROM order_items GROUP BY 1)
+SELECT YEAR(purchase_month) AS year, COUNT(*) AS orders, ROUND(SUM(gmv) / 1e6, 2) AS gmv_brl_m,
+       ROUND(SUM(gmv) / COUNT(g.order_id), 2) AS aov_brl
+FROM orders o LEFT JOIN g USING (order_id)
+WHERE in_window AND MONTH(purchase_month) <= 8
+GROUP BY 1 ORDER BY 1
+""").df().set_index("year")
+ytd.loc["growth %"] = (ytd.loc[2018] / ytd.loc[2017] * 100 - 100).round(1)
+ytd'''),
+    ("code", '''\
+fig, ax = plt.subplots(1, 2, figsize=(12, 3.8))
+ax[0].bar(monthly["month"], monthly["gmv_brl_k"], width=25, color=ACCENT)
+ax[0].set_title("GMV per month (R$ thousand)", loc="left", color=INK)
+ax[0].yaxis.set_major_formatter(mtick.StrMethodFormatter("{x:,.0f}"))
+ax[1].plot(monthly["month"], monthly["aov_brl"], color=INK, marker="o", ms=3)
+ax[1].set_title("Average order value (R$)", loc="left", color=INK)
+ax[1].set_ylim(0, monthly["aov_brl"].max() * 1.2)
+for a in ax:
+    a.tick_params(axis="x", rotation=45)
+fig.suptitle("Growth came from more orders, not bigger baskets", x=0.01, ha="left",
+             fontweight="bold", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "02_monthly_growth.png"); plt.show()
+print(f"AOV range: R${monthly.aov_brl.min():.2f} – R${monthly.aov_brl.max():.2f}; "
+      f"orders range: {monthly.orders.min():,} – {monthly.orders.max():,}")'''),
+    ("md", "## 2. Mix: which categories make the money, and how concentrated is it?"),
+    ("code", '''\
+cat = con.sql("""
+WITH c AS (
+    SELECT p.category, COUNT(DISTINCT i.order_id) AS orders, SUM(i.price) AS gmv
+    FROM order_items i JOIN orders o USING (order_id) JOIN products p USING (product_id)
+    WHERE o.in_window GROUP BY 1
+)
+SELECT category, orders, ROUND(gmv / 1e3, 1) AS gmv_brl_k,
+       ROUND(gmv / orders, 2) AS gmv_per_order,
+       ROUND(100.0 * gmv / SUM(gmv) OVER (), 2) AS share_pct,
+       ROUND(100.0 * SUM(gmv) OVER (ORDER BY gmv DESC) / SUM(gmv) OVER (), 1) AS cum_share_pct,
+       RANK() OVER (ORDER BY gmv DESC) AS rnk
+FROM c ORDER BY gmv DESC
+""").df()
+n80 = int((cat["cum_share_pct"] < 80).sum() + 1)
+print(f"{len(cat)} categories; the top {n80} make 80% of GMV; top 10 = "
+      f"{cat.share_pct.head(10).sum():.1f}%")
+cat.head(15)'''),
+    ("code", '''\
+top = cat.head(15).iloc[::-1]
+fig, ax = plt.subplots(figsize=(10, 5.2))
+ax.barh(top["category"], top["gmv_brl_k"], color=ACCENT)
+for y, (v, s) in enumerate(zip(top["gmv_brl_k"], top["share_pct"])):
+    ax.text(v + 15, y, f"R${v:,.0f}k · {s:.1f}%", va="center", fontsize=8, color=INK)
+ax.set_xlim(0, top["gmv_brl_k"].max() * 1.25)
+ax.set_xlabel("GMV, R$ thousand (Jan 2017 – Aug 2018)")
+ax.set_title(f"Top 15 of {len(cat)} categories by GMV — {n80} categories make 80% of it",
+             loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "02_category_gmv.png"); plt.show()'''),
+]
+
 
 def build(cells, path: Path) -> None:
     nb = nbf.v4.new_notebook()
@@ -225,6 +314,15 @@ def build(cells, path: Path) -> None:
     print("wrote", path.relative_to(ROOT))
 
 
+NOTEBOOKS = {
+    "01_data_quality.ipynb": NB01,
+    "02_eda.ipynb": NB02,
+}
+
 if __name__ == "__main__":
+    import sys
+    filt = sys.argv[1] if len(sys.argv) > 1 else ""
     NB.mkdir(exist_ok=True)
-    build(NB01, NB / "01_data_quality.ipynb")
+    for name, cells in NOTEBOOKS.items():
+        if filt in name:
+            build(cells, NB / name)
