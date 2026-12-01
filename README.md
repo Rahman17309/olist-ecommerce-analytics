@@ -4,8 +4,8 @@ End-to-end analysis of **~100k real marketplace orders** from Olist, Brazil's la
 marketplace: sales growth, delivery performance, customer reviews and seller quality — built with Python,
 DuckDB SQL and reproducible, executed notebooks.
 
-> Status: **in progress — Day 1 of 7 (30 Nov 2026): problem statement, data dictionary, verified download
-> and data-quality pipeline done.** Next: exploratory analysis and first findings.
+> Status: **in progress — Day 2 of 7 (1 Dec 2026): data-quality pipeline and exploratory analysis done.**
+> Next: SQL deep-dive (seller scorecard, delivery legs, cohorts).
 
 ## The business problem
 
@@ -78,6 +78,39 @@ What it found in real data:
 plus R$2.24 M freight; 97.09% delivered; 6.79% of delivered orders arrived after the promised date;
 median delivery time 10.2 days.
 
+## First findings (Day 2 — exploratory analysis)
+
+From [`notebooks/02_eda.ipynb`](notebooks/02_eda.ipynb). Descriptive only; the causal question is tested on Thursday.
+
+| Area | Finding |
+|---|---|
+| Growth | Jan–Aug 2018 vs Jan–Aug 2017: orders +135%, GMV +138%, average order value flat at R$137 |
+| Mix | 18 of 74 categories make 80% of GMV; health & beauty and watches & gifts lead |
+| Delivery | 6.79% of delivered orders arrive late; peaks of 12.4% (Nov 2017) and 19.0% (Mar 2018) |
+| Geography | SP 4.5% late vs MA 17.5%, CE 13.8%, RJ 12.1% — even though distant states get longer promises |
+| Satisfaction | on time: 4.29★ and 6.6% 1-star · 1–3 days late: 3.29★ · 8–14 days late: 1.67★ and 70.6% 1-star |
+| Share of pain | late orders are 6.68% of reviewed deliveries but 36.82% of all 1-star reviews |
+| Sellers | top 10% of 3,068 sellers make 67.4% of GMV (Gini 0.79); 58.7% have fewer than 10 orders |
+| Retention | only 3.06% of customers ordered more than once |
+
+![Review score by days late](images/02_review_by_lateness.png)
+
+Late deliveries cluster in peak months, when median delivery time also rose:
+
+![Late-delivery rate by month](images/02_late_rate_by_month.png)
+
+…and in states far from São Paulo, where 60% of sellers are based:
+
+![Late-delivery rate by state](images/02_late_rate_by_state.png)
+
+Growth came from more orders, not bigger baskets:
+
+![Monthly GMV and AOV](images/02_monthly_growth.png)
+
+**What this means for the rest of the week:** lateness looks like the main lever on satisfaction, and it
+is concentrated in time (peaks), place (North-East and RJ) and — to be checked — in a minority of sellers.
+With a 3% repeat rate the first delivery is nearly the whole customer relationship.
+
 ## Project structure
 
 ```
@@ -86,6 +119,7 @@ src/clean.py            32 DQ rules -> data/clean/*.parquet, dq_log.csv, validat
 src/build_notebooks.py  writes the notebooks from source cells
 src/run_notebooks.py    executes every notebook with nbclient (outputs are real)
 notebooks/01_data_quality.ipynb
+notebooks/02_eda.ipynb  growth, category mix, delivery by month/state, reviews vs lateness, sellers, retention
 docs/data_dictionary.md
 images/                 charts saved by the notebooks
 run_all.sh              one-command rebuild
@@ -103,7 +137,7 @@ pip install -r requirements.txt
 | Day | Focus | Status |
 |---|---|---|
 | Mon | Problem, data dictionary, verified download, data-quality pipeline | ✅ |
-| Tue | EDA and first findings | |
+| Tue | EDA and first findings | ✅ |
 | Wed | SQL deep-dive: seller scorecard, cohorts, delivery funnel (CTEs + window functions) | |
 | Thu | Statistics: effect of late delivery on review score, with proper tests and controls | |
 | Fri | Dashboard | |
