@@ -4,8 +4,8 @@ End-to-end analysis of **~100k real marketplace orders** from Olist, Brazil's la
 marketplace: sales growth, delivery performance, customer reviews and seller quality — built with Python,
 DuckDB SQL and reproducible, executed notebooks.
 
-> Status: **in progress — Day 2 of 7 (1 Dec 2026): data-quality pipeline and exploratory analysis done.**
-> Next: SQL deep-dive (seller scorecard, delivery legs, cohorts).
+> Status: **in progress — Day 3 of 7 (2 Dec 2026): data quality, exploratory analysis and SQL deep-dive done.**
+> Next: statistics — the effect of late delivery on reviews, with controls.
 
 ## The business problem
 
@@ -111,6 +111,38 @@ Growth came from more orders, not bigger baskets:
 is concentrated in time (peaks), place (North-East and RJ) and — to be checked — in a minority of sellers.
 With a 3% repeat rate the first delivery is nearly the whole customer relationship.
 
+## SQL deep-dive (Day 3)
+
+From [`notebooks/03_sql_deep_dive.ipynb`](notebooks/03_sql_deep_dive.ipynb). The logic lives in seven
+commented DuckDB files in [`sql/`](sql) — CTEs, window functions (`RANK`, `PERCENT_RANK`, `NTILE`,
+running `SUM … OVER`, `ROW_NUMBER`), `UNPIVOT`, `FILTER` and `QUANTILE_CONT` — so each query can be
+reviewed and reused outside the notebook.
+
+| Question | Answer |
+|---|---|
+| Which leg makes an order late? | **Carrier transit.** Late orders take 33.9 days on average vs 11.0; 87% of the extra time is transit (median 26.2 vs 7.0 days), 13% the seller handoff, <1% payment approval |
+| Do sellers' missed deadlines matter? | Orders handed to the carrier after the seller's shipping limit are late 21.1% of the time vs 5.4% (3.9×). They are 8.9% of orders and 27.7% of late ones — a real lever, but 72% of late orders were shipped on time |
+| Where are late orders made? | 2 of 408 seller→customer state routes make 39.4% of late orders. **SP → RJ** is the problem lane: 8.5% of orders, 14.3% late, 17.6% of all late orders, median transit 9.1 days vs 3.6 within SP |
+| Which sellers? | A scorecard of the 412 sellers with ≥ 50 orders flags **78** whose late rate is above the market even at the low end of a 95% Wilson interval, or whose shrunk (Bayesian) review score is in the bottom 10%. They handle 20.4% of deliveries but 31.4% of late orders and 29.9% of 1-star reviews. **4 of the top 5 sellers by GMV** are on it |
+| Is "3% repeat" real? | 29.4% of multi-order customers only ordered within the same 24 hours (split baskets). The true return rate is 2.16% |
+| Does a bad first order cost the second? | 180-day repeat: 1.58% after a late first order vs 2.00% on time (p = 0.066, borderline); 1.68% after a 1–2★ review vs 2.03% after 4–5★ (p = 0.045). Small in absolute terms on a ~2% base |
+
+![Delivery legs: late vs on-time orders](images/03_delivery_legs.png)
+
+![Top routes by late orders](images/03_late_routes.png)
+
+![Seller scorecard](images/03_seller_scorecard.png)
+
+Monthly cohorts confirm there is no retention curve to manage — a few tenths of a percent of each cohort
+come back in any later month:
+
+![Cohort retention heatmap](images/03_cohort_retention.png)
+
+**What changes for the recommendations:** the biggest lever is the carrier (start with the SP → RJ lane
+and peak-season capacity), then seller handling-time rules for the "late" part of the watchlist, then
+listing and product quality for the "low reviews" sellers. Repeat-purchase revenue is too small and the
+effect too uncertain to be the headline.
+
 ## Project structure
 
 ```
@@ -118,8 +150,10 @@ src/download_data.py    pinned, hash-verified download of the raw CSVs
 src/clean.py            32 DQ rules -> data/clean/*.parquet, dq_log.csv, validation_report.csv, quarantine
 src/build_notebooks.py  writes the notebooks from source cells
 src/run_notebooks.py    executes every notebook with nbclient (outputs are real)
+sql/                    7 commented DuckDB queries used by notebook 03
 notebooks/01_data_quality.ipynb
 notebooks/02_eda.ipynb  growth, category mix, delivery by month/state, reviews vs lateness, sellers, retention
+notebooks/03_sql_deep_dive.ipynb  delivery legs, routes, seller scorecard, cohorts, repeat vs first experience
 docs/data_dictionary.md
 images/                 charts saved by the notebooks
 run_all.sh              one-command rebuild
@@ -138,7 +172,7 @@ pip install -r requirements.txt
 |---|---|---|
 | Mon | Problem, data dictionary, verified download, data-quality pipeline | ✅ |
 | Tue | EDA and first findings | ✅ |
-| Wed | SQL deep-dive: seller scorecard, cohorts, delivery funnel (CTEs + window functions) | |
+| Wed | SQL deep-dive: delivery legs, routes, seller scorecard, cohorts (CTEs + window functions) | ✅ |
 | Thu | Statistics: effect of late delivery on review score, with proper tests and controls | |
 | Fri | Dashboard | |
 | Sat | R$ impact sizing, recommendations, case study | |
