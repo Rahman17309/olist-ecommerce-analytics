@@ -126,3 +126,86 @@ A: Lifetime value is mostly one order, so acquisition cost has to be recovered o
 and the first delivery experience is the only chance to earn a second order. It also means cohort
 retention curves will be flat, so I would look at reasons (category type, bad first experience) rather
 than expecting a classic retention curve.
+
+## Day 3 (Wed 2 Dec 2026) — SQL deep-dive
+
+### What I did
+- Moved the analysis SQL into seven commented files in `sql/`, and built notebook 03 to print each query,
+  run it on DuckDB and read the result. Five new charts.
+- Split every delivered order into three legs (payment approval, seller → carrier, carrier transit) with
+  `UNPIVOT`, and decomposed the extra time of late orders by leg. A validation cell checks that the leg
+  means add up to the total delivery time (11.02 vs 11.03 days on time, 33.94 vs 33.94 late).
+- Compared orders where the seller missed its shipping limit with those shipped on time, and ranked 408
+  seller-state → customer-state routes by late orders with a running cumulative share.
+- Built a seller scorecard for the 412 sellers with ≥ 50 single-seller orders: GMV rank, late rate with a
+  Wilson 95% lower bound, Bayesian-shrunk review score, `PERCENT_RANK` and `NTILE` deciles, and a
+  watchlist reason. 78 sellers were flagged.
+- Found that 29.4% of "repeat customers" from Day 2 only ordered within the same 24 hours, redefined a
+  return as an order more than 24 hours later, built a monthly cohort heatmap and tested whether a late or
+  badly reviewed first order lowers 180-day repeat purchase (two-proportion z-test, chi-square, Wilson CIs).
+- Corrected my own first draft: I had written that a late first order "lowers" repeat purchase, but the
+  test gives p = 0.066, so the README now calls it borderline.
+
+### Key concepts
+- **Decompose with means, describe with medians.** Means add up across legs (approval + handoff + transit
+  = total), so "87% of the extra time is transit" is an exact decomposition. Medians don't add up, but are
+  better for describing a typical order; I report both.
+- **Wilson lower bound for rates.** A seller with 3 late out of 20 has a 15% late rate but a very wide
+  interval. Flagging only when the *lower* bound of the 95% interval is above the market rate keeps
+  noisy small sellers off the list without an arbitrary volume cut-off.
+- **Bayesian (shrunk) average for ratings.** (n·mean + m·market_mean) / (n + m) pulls small samples
+  toward the market mean; with m = 50, a seller needs many reviews to move far from 4.1. Same idea as
+  IMDb's weighted rating.
+- **Grain and attribution.** Reviews are per order, but an order can have several sellers. The scorecard
+  uses single-seller orders only, otherwise a bad review would be charged to every seller in the basket.
+- **Define the event before measuring it.** "Ordered twice" included split baskets placed minutes apart.
+  Changing the definition of a return (> 24 hours later) moved the repeat rate from 3.06% to 2.16%.
+- **Equal follow-up windows.** Repeat rates are only comparable if every customer had the same time to
+  come back, so the test only uses first orders at least 180 days before the data ends.
+- **Pooled test vs unpooled CI.** The pooled z-test (p = 0.066) and the unpooled 95% CI (−0.83 to −0.01 pp)
+  disagree at the edge. When two reasonable methods disagree, the honest summary is "borderline".
+
+### Interview Q&A
+
+**Q: How did you find out which part of the delivery process causes late orders?**
+A: I split each order's time into three legs using the four timestamps — purchase → approval, approval →
+handed to carrier, carrier → customer — and compared the mean of each leg for late and on-time orders.
+Because the means add up to the total, the differences decompose the extra time exactly: 87% was carrier
+transit, 13% the seller handoff, under 1% payment approval. I checked the sum against the total delivery
+time in a separate query, and counted the 1,204 orders with a negative leg instead of silently dropping
+them.
+
+**Q: Why not just rank sellers by late rate?**
+A: Because small sellers dominate the extremes by chance: 2 late out of 10 is 20%. I required 50 orders,
+then flagged a seller only if the Wilson 95% lower bound of its late rate was still above the market rate,
+and used a Bayesian-shrunk review score. That gave 78 sellers who carry 31.4% of late orders on 20.4% of
+deliveries — and 4 of the top 5 sellers by GMV, which a naive ranking would have hidden behind small sellers.
+
+**Q: What is the difference between `RANK`, `DENSE_RANK`, `ROW_NUMBER` and `NTILE`?**
+A: `ROW_NUMBER` gives unique numbers even for ties (I used it to pick each customer's first order, with
+order_id as a tie-breaker so it's deterministic). `RANK` gives ties the same rank and skips the next ones
+(1, 1, 3); `DENSE_RANK` doesn't skip (1, 1, 2). `NTILE(10)` splits ordered rows into ten equal-sized
+buckets — I used it for review deciles.
+
+**Q: How do you compute a running cumulative share in SQL?**
+A: `SUM(x) OVER (ORDER BY x DESC ROWS UNBOUNDED PRECEDING) / SUM(x) OVER ()`. Two details: add a
+tie-breaker column to the `ORDER BY` so ties don't share a running total, and compute shares *before*
+filtering (I kept the ≥ 300-order filter in an outer query) so the denominator is all routes, not only the
+ones shown.
+
+**Q: Your repeat-purchase test had p = 0.066. What do you tell the business?**
+A: That the direction is consistent (late first orders and 1–2★ first reviews both come back less often)
+but the evidence on lateness alone is borderline, and the absolute effect is small: 0.42 percentage points
+on a 2% base. I would not put an R$ figure on lost repeat revenue from this; the stronger, well-measured
+cost of lateness is the review score, which is where I would size impact.
+
+**Q: How would you build a cohort retention table in SQL?**
+A: Find each customer's first purchase month with `MIN(ts)` grouped by customer, join back to all their
+orders, compute `DATE_DIFF('month', cohort, order_month)`, count distinct customers per cohort and month
+offset, and divide by cohort size. Then mask the cells the data can't observe yet (cohort + k beyond the
+last month) so they aren't read as zero retention.
+
+**Q: What surprised you in the data today?**
+A: That 29% of "repeat customers" were split baskets — several orders within an hour, usually one per
+seller. It is a definition problem, not a behaviour, and it would have inflated any loyalty or CLV
+analysis by about 40% (3.06% vs 2.16%).
