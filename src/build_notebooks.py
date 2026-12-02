@@ -532,6 +532,309 @@ with pd.option_context("display.max_colwidth", 200):
 ]
 
 
+# ---------------------------------------------------------------- 03 · SQL deep-dive
+NB03 = [
+    ("md", """\
+# 03 · SQL deep-dive: which delivery leg fails, which sellers, and does it cost repeat business?
+
+**Questions for this notebook** (following Day 2's leads):
+1. When an order is late, *which leg* of the journey caused it — payment approval, the seller handing the
+   parcel to the carrier, or the carrier's transit?
+2. Do sellers who miss their shipping deadline drive lateness, and which **seller → customer state
+   routes** produce most late orders?
+3. **Seller scorecard:** which high-volume sellers are reliably worse than the marketplace on delivery
+   or reviews, with guards against small samples?
+4. **Retention:** what do monthly cohorts look like once split baskets are removed, and does a late or
+   badly-reviewed first order lower the chance of a second?
+
+All business logic lives in standalone, commented SQL files in [`sql/`](../sql) (CTEs, window functions,
+`UNPIVOT`, `FILTER`, `QUANTILE_CONT`), so they can be reviewed and reused outside the notebook. Each
+section prints the query, runs it on DuckDB and reads the result. Conventions as before: in-window orders,
+GMV = Σ item price, people = `customer_unique_id`."""),
+    ("code", SETUP + '''\
+from IPython.display import Markdown, display
+import numpy as np
+from scipy import stats
+
+SQL = ROOT / "sql"
+
+def show_sql(name):
+    display(Markdown(f"`sql/{name}`\\n```sql\\n{(SQL / name).read_text().strip()}\\n```"))
+
+def run_sql(name):
+    return con.sql((SQL / name).read_text()).df()'''),
+    ("md", "## 1. Which leg of the delivery makes an order late?"),
+    ("code", 'show_sql("01_delivery_legs.sql")'),
+    ("code", '''\
+legs = run_sql("01_delivery_legs.sql")
+print(f"orders used: {legs.orders_used[0]:,}; left out because a leg was negative "
+      f"(e.g. approved after the carrier pickup): {legs.orders_with_negative_leg[0]:,}")
+legs.drop(columns=["orders_used", "orders_with_negative_leg"])'''),
+    ("code", '''\
+# Validation: the three leg means must add up to the mean purchase -> delivery time of the same orders.
+check = con.sql("""
+SELECT is_late, AVG(delivery_days) AS mean_total
+FROM orders
+WHERE in_window AND is_late IS NOT NULL AND order_approved_at IS NOT NULL
+  AND order_delivered_carrier_date IS NOT NULL
+  AND order_approved_at >= order_purchase_timestamp
+  AND order_delivered_carrier_date >= order_approved_at
+  AND order_delivered_customer_date >= order_delivered_carrier_date
+GROUP BY 1 ORDER BY 1
+""").df().set_index("is_late")["mean_total"]
+sum_on, sum_late = legs.on_time_mean_days.sum(), legs.late_mean_days.sum()
+print(f"on time: legs sum {sum_on:.2f} vs total {check[False]:.2f} · "
+      f"late: legs sum {sum_late:.2f} vs total {check[True]:.2f}")
+assert abs(sum_on - check[False]) < 0.05 and abs(sum_late - check[True]) < 0.05'''),
+    ("code", '''\
+lab = {"approval": "Payment approval", "seller_handoff": "Seller → carrier",
+       "carrier_transit": "Carrier transit"}
+y = np.arange(len(legs))[::-1]
+fig, ax = plt.subplots(figsize=(10, 3.6))
+ax.barh(y + .2, legs.on_time_mean_days, height=.38, color=ACCENT, label="on-time orders")
+ax.barh(y - .2, legs.late_mean_days, height=.38, color=BAD, label="late orders")
+for yi, (a, b, s) in zip(y, legs[["on_time_mean_days", "late_mean_days", "share_of_excess_pct"]].values):
+    ax.text(a + .3, yi + .2, f"{a:.1f} d", va="center", fontsize=8, color=INK)
+    ax.text(b + .3, yi - .2, f"{b:.1f} d  ·  {s:.0f}% of the extra time" if s >= 1 else
+            f"{b:.1f} d  ·  <1% of the extra time", va="center", fontsize=8,
+            color=INK)
+ax.set_yticks(y, [lab[l] for l in legs.leg]); ax.set_xlabel("mean days")
+ax.set_xlim(0, legs.late_mean_days.max() * 1.45)
+ax.legend(frameon=False, loc="upper right")
+ax.set_title("Late orders lose their time in the carrier's hands, not at the seller or payment step",
+             loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "03_delivery_legs.png"); plt.show()'''),
+    ("md", """\
+**Reading:** a late order takes about 23 days longer than an on-time one end to end (33.9 vs 11.0 mean days),
+and 87% of that extra time is carrier transit; the seller handoff explains about 13% and payment approval almost nothing.
+Means are used because they add up exactly across legs (the validation cell checks this); medians tell the
+same story (transit 7.0 → 26.2 days). Payment approval is not the problem."""),
+    ("md", "## 2. Seller deadlines and the routes that produce late orders"),
+    ("code", 'show_sql("02_handoff_vs_late.sql")\nhandoff = run_sql("02_handoff_vs_late.sql")\nhandoff'),
+    ("code", '''\
+missed, ok = handoff.set_index("seller_handoff").loc[["seller missed shipping limit", "seller shipped on time"]].itertuples(index=False)
+print(f"late rate when the seller missed its shipping limit: {missed.late_pct:.1f}% vs "
+      f"{ok.late_pct:.1f}% when it shipped on time ({missed.late_pct / ok.late_pct:.1f}×); "
+      f"these orders are {missed.share_of_orders_pct:.1f}% of deliveries but "
+      f"{missed.share_of_late_orders_pct:.1f}% of late ones")'''),
+    ("md", """\
+**Reading:** sellers miss the shipping limit on about 9% of orders, and those orders are late about four times
+as often (3.9×). That is a lever Olist controls directly through seller rules — but it is the smaller one: about 72%
+of late orders were handed over on time and still arrived late, which points back at the carrier leg."""),
+    ("code", 'show_sql("03_late_routes.sql")\nroutes = run_sql("03_late_routes.sql")\nroutes.head(12)'),
+    ("code", '''\
+top_r = routes.head(12).iloc[::-1]
+fig, ax = plt.subplots(figsize=(10, 4.8))
+ax.barh(top_r.route, top_r.late_orders, color=[BAD if v >= 10 else ACCENT for v in top_r.late_pct])
+for yi, (n, p, d) in enumerate(top_r[["late_orders", "late_pct", "delivered"]].values):
+    ax.text(n + 12, yi, f"{n:,.0f} late  ·  {p:.1f}% of {d:,.0f}", va="center", fontsize=8, color=INK)
+ax.set_xlim(0, top_r.late_orders.max() * 1.45); ax.set_xlabel("late orders (Jan 2017 – Aug 2018)")
+ax.set_title(f"Top 12 seller → customer state routes by late orders (red: late rate ≥ 10%)\\n"
+             f"together {routes.head(12).share_of_late_pct.sum():.1f}% of all late single-seller orders",
+             loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "03_late_routes.png"); plt.show()
+print(f"{routes.routes_total[0]} routes in total; top 2 routes = "
+      f"{routes.head(2).share_of_late_pct.sum():.1f}% of late orders")'''),
+    ("md", """\
+**Reading:** two routes out of 408 produce about 39% of late orders. SP → SP has the most late orders only
+because it is huge (4.7% late, close to average). **SP → RJ is the real problem lane**: 8.5% of orders, 14.3%
+late, 17.6% of all late orders, with a median carrier transit of 9 days against 3.6 within SP. SP → BA, ES and
+CE are nearly as bad in rate (12.5–13.9%) but much smaller. A carrier review of the SP → RJ lane is the single most
+concentrated fix."""),
+    ("md", "## 3. Seller scorecard"),
+    ("code", 'show_sql("04_seller_scorecard.sql")\nsc = run_sql("04_seller_scorecard.sql")\nsc.head(15)'),
+    ("code", '''\
+# How much of the marketplace's pain sits with the watchlist? Totals over ALL single-seller delivered
+# orders (including sellers below the 50-order bar).
+tot = con.sql("""
+WITH single AS (SELECT order_id FROM order_items GROUP BY 1 HAVING COUNT(DISTINCT seller_id) = 1)
+SELECT COUNT(*) AS delivered, SUM(CASE WHEN o.is_late THEN 1 ELSE 0 END) AS late_orders,
+       SUM(CASE WHEN r.review_score = 1 THEN 1 ELSE 0 END) AS one_star,
+       (SELECT SUM(price) FROM order_items JOIN single USING (order_id)
+        JOIN orders o2 USING (order_id) WHERE o2.in_window AND o2.is_late IS NOT NULL) AS gmv
+FROM orders o JOIN single USING (order_id) LEFT JOIN order_reviews r USING (order_id)
+WHERE o.in_window AND o.is_late IS NOT NULL
+""").df().iloc[0]
+wl = sc[sc.watchlist_reason.notna()]
+summary = pd.DataFrame({
+    "sellers": [len(sc), len(wl)],
+    "share_of_delivered_pct": [100 * sc.delivered.sum() / tot.delivered, 100 * wl.delivered.sum() / tot.delivered],
+    "share_of_gmv_pct": [100 * sc.gmv.sum() / tot.gmv, 100 * wl.gmv.sum() / tot.gmv],
+    "share_of_late_pct": [100 * sc.late_orders.sum() / tot.late_orders, 100 * wl.late_orders.sum() / tot.late_orders],
+    "share_of_1star_pct": [100 * sc.one_star.sum() / tot.one_star, 100 * wl.one_star.sum() / tot.one_star],
+}, index=["scored sellers (≥ 50 orders)", "watchlist"]).round(1)
+print(f"single-seller delivered orders: {tot.delivered:,.0f}; market late rate {sc.market_late_pct[0]}%; "
+      f"review P10 cut-off {sc.review_p10[0]}")
+display(sc.watchlist_reason.value_counts().rename("sellers").to_frame())
+summary'''),
+    ("code", '''\
+fig, ax = plt.subplots(figsize=(10, 5.6))
+base = sc[sc.watchlist_reason.isna()]
+size = lambda g: 12 + 380 * g / sc.gmv.max()
+ax.scatter(base.late_pct, base.review_bayes, s=size(base.gmv), color=MUTED, alpha=.45, lw=0,
+           label="other scored sellers")
+ax.scatter(wl.late_pct, wl.review_bayes, s=size(wl.gmv), color=BAD, alpha=.75, lw=0,
+           label=f"watchlist ({len(wl)})")
+ax.axvline(sc.market_late_pct[0], color=INK, ls="--", lw=1)
+ax.axhline(sc.review_p10[0], color=INK, ls=":", lw=1)
+ax.text(sc.market_late_pct[0] + .3, sc.review_bayes.max(), f"market late rate {sc.market_late_pct[0]:.1f}%",
+        fontsize=8, color=INK, va="top")
+ax.text(sc.late_pct.max(), sc.review_p10[0] + .02, "bottom-10% review cut-off", fontsize=8, color=INK,
+        ha="right")
+for _, r in wl.nsmallest(5, "gmv_rank").iterrows():
+    ax.annotate(f"#{r.gmv_rank} by GMV", (r.late_pct, r.review_bayes), xytext=(6, -10),
+                textcoords="offset points", fontsize=7, color=BAD)
+ax.xaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+ax.set_xlabel("late-delivery rate"); ax.set_ylabel("review score (Bayesian average)")
+ax.legend(frameon=False, loc="lower left")
+ax.set_title(f"Seller scorecard: {len(sc)} sellers with ≥ 50 orders (bubble = GMV)\\n"
+             f"{len(wl)} on the watchlist carry {summary.loc['watchlist','share_of_late_pct']:.0f}% of late orders "
+             f"and {summary.loc['watchlist','share_of_1star_pct']:.0f}% of 1-star reviews", loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "03_seller_scorecard.png"); plt.show()'''),
+    ("code", '''\
+cols = ["gmv_rank", "delivered", "gmv", "late_pct", "late_pct_wilson_low", "missed_ship_limit_pct",
+        "review_bayes", "one_star", "watchlist_reason"]
+print("Watchlist sellers among the top 50 by GMV (seller ids shortened):")
+top_wl = wl[wl.gmv_rank <= 50].assign(seller=lambda d: d.seller_id.str[:8]).set_index("seller")[cols]
+top_wl'''),
+    ("code", '''\
+# Does missing the shipping limit explain the late watchlist sellers? Compare medians.
+grp = sc.assign(group=sc.watchlist_reason.fillna("not on watchlist")).groupby("group")
+grp[["late_pct", "missed_ship_limit_pct", "review_bayes"]].median().round(2).join(grp.size().rename("sellers"))'''),
+    ("md", """\
+**Reading:** 78 of the 412 sellers with at least 50 orders land on the watchlist — late more often than the
+market even at the optimistic end of a 95% Wilson interval, or in the bottom 10% on shrunk review score.
+They handle 20.4% of single-seller deliveries but carry 31.4% of late orders and 29.9% of 1-star reviews.
+The "late" sellers miss their shipping limit more than twice as often as sellers off the list (median 9.7%
+vs 3.8%; 29.4% for "late + low reviews"), so for them seller rules (handling-time SLAs, penalties) are the
+right tool. The "low reviews" sellers deliver on time about as often as everyone else (median late rate
+5.9% vs 5.1%), so their problem is product or listing quality, not logistics. Four of the top five sellers
+by GMV are on the watchlist, so this is not a long-tail issue — and the Wilson / Bayesian guards keep
+small sellers with a few unlucky orders off the list."""),
+    ("md", "## 4. Retention: cohorts and the effect of the first experience"),
+    ("code", 'show_sql("07_split_baskets.sql")\nsplit = run_sql("07_split_baskets.sql")\nsplit'),
+    ("md", """\
+**Reading:** Day 2's 3.06% "repeat customers" overstates loyalty: about 29% of them only placed several
+orders within the same 24 hours (split baskets — usually several sellers or a payment retry). Customers
+who genuinely came back are about 2.2% of all customers. The cohort and repeat queries below therefore
+count a return only if it is more than 24 hours after the first order."""),
+    ("code", 'show_sql("05_cohort_retention.sql")\ncoh = run_sql("05_cohort_retention.sql")\ncoh.head()'),
+    ("code", '''\
+tri = coh.pivot(index="cohort", columns="months_since", values="return_pct")
+sizes = coh.groupby("cohort")["cohort_size"].first()
+tri = tri.reindex(sorted(set(coh.cohort)), columns=range(1, 13))
+# mask cells the data cannot observe yet (cohort month + k after Aug 2018)
+last = pd.Timestamp("2018-08-01")
+for c in tri.index:
+    for k in tri.columns:
+        if c + pd.DateOffset(months=k) > last:
+            tri.loc[c, k] = np.nan
+        elif pd.isna(tri.loc[c, k]):
+            tri.loc[c, k] = 0.0
+fig, ax = plt.subplots(figsize=(11, 6.2))
+im = ax.imshow(tri.values, cmap="Blues", aspect="auto", vmin=0, vmax=np.nanpercentile(tri.values, 98))
+for i in range(tri.shape[0]):
+    for j in range(tri.shape[1]):
+        v = tri.values[i, j]
+        if not np.isnan(v):
+            ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=7,
+                    color="white" if v > np.nanpercentile(tri.values, 80) else INK)
+ax.set_xticks(range(12), [f"+{k}" for k in tri.columns])
+ax.set_yticks(range(len(tri)), [f"{c:%b %Y} (n={sizes[c]:,})" for c in tri.index], fontsize=8)
+ax.set_xlabel("months after first purchase"); ax.grid(False)
+fig.colorbar(im, ax=ax, fraction=.025, label="% of cohort ordering again")
+ax.set_title("Monthly cohorts: % of customers who order again k months later (split baskets excluded)",
+             loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "03_cohort_retention.png"); plt.show()
+w = coh[coh.apply(lambda r: r.cohort + pd.DateOffset(months=int(r.months_since)) <= last, axis=1)]
+curve = (w.groupby("months_since").returning_customers.sum()
+         / coh.assign(obs=lambda d: d.cohort).drop_duplicates("cohort")
+              .pipe(lambda s: pd.Series({k: s[s.cohort + pd.DateOffset(months=k) <= last].cohort_size.sum()
+                                         for k in range(1, 13)})) * 100)
+print("weighted return % by month after first purchase:", curve.round(3).to_dict())'''),
+    ("md", """\
+**Reading:** there is no classic retention curve to manage: in any month after the first purchase only a
+few tenths of a percent of a cohort come back, with no cohort standing out. Retention will not move the
+numbers in the short term; the first order *is* the customer relationship."""),
+    ("code", 'show_sql("06_repeat_by_first_experience.sql")\nrep1 = run_sql("06_repeat_by_first_experience.sql")'),
+    ("code", '''\
+def wilson(k, n, z=1.96):
+    p = k / n; d = 1 + z**2 / n
+    c = (p + z**2 / (2 * n)) / d; h = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / d
+    return c - h, c + h
+
+rep1["repeat_pct"] = 100 * rep1.repeaters / rep1.customers
+ci = rep1.apply(lambda r: wilson(r.repeaters, r.customers), axis=1, result_type="expand") * 100
+rep1["ci_low"], rep1["ci_high"] = ci[0], ci[1]
+display(rep1.round(2))
+
+# Two-proportion z-test: late vs on-time first delivery
+d = rep1[rep1.dimension == "delivery"].set_index("first_experience")
+k1, n1, k0, n0 = d.loc["late", "repeaters"], d.loc["late", "customers"], d.loc["on time", "repeaters"], d.loc["on time", "customers"]
+p1, p0 = k1 / n1, k0 / n0; pp = (k1 + k0) / (n1 + n0)
+z = (p1 - p0) / np.sqrt(pp * (1 - pp) * (1 / n1 + 1 / n0)); pval = 2 * stats.norm.sf(abs(z))
+se = np.sqrt(p1 * (1 - p1) / n1 + p0 * (1 - p0) / n0)
+print(f"180-day repeat: late first order {100*p1:.2f}% vs on time {100*p0:.2f}% · "
+      f"difference {100*(p1-p0):+.2f} pp (95% CI {100*(p1-p0-1.96*se):+.2f} to {100*(p1-p0+1.96*se):+.2f}) · "
+      f"relative {100*(p1/p0-1):+.0f}% · z = {z:.2f}, p = {pval:.3f}")
+r = rep1[rep1.dimension == "review"].set_index("first_experience")
+table = [[r.loc[g, "repeaters"], r.loc[g, "customers"] - r.loc[g, "repeaters"]] for g in ["1–2 stars", "4–5 stars"]]
+chi2, p_rev, _, _ = stats.chi2_contingency(table, correction=False)
+print(f"180-day repeat: 1–2 stars {r.loc['1–2 stars','repeat_pct']:.2f}% vs 4–5 stars "
+      f"{r.loc['4–5 stars','repeat_pct']:.2f}% · chi-square p = {p_rev:.3f}")'''),
+    ("code", '''\
+fig, ax = plt.subplots(figsize=(10, 3.6))
+plot = rep1[rep1.first_experience != "no review"].reset_index(drop=True)
+xs = np.arange(len(plot))
+colors = [BAD if e in ("late", "1–2 stars") else ACCENT for e in plot.first_experience]
+ax.bar(xs, plot.repeat_pct, color=colors, width=.6)
+ax.errorbar(xs, plot.repeat_pct, yerr=[plot.repeat_pct - plot.ci_low, plot.ci_high - plot.repeat_pct],
+            fmt="none", ecolor=INK, capsize=4, lw=1)
+for x, (v, n) in zip(xs, plot[["repeat_pct", "customers"]].values):
+    ax.text(x + .32, v, f"{v:.2f}%\\n(n={n:,.0f})", fontsize=8, color=INK, va="center")
+ax.set_xticks(xs, [f"{dim}: {e}" for dim, e in zip(plot.dimension, plot.first_experience)], fontsize=8)
+ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=1))
+ax.set_ylabel("ordered again within 180 days")
+ax.set_title("Repeat purchase within 180 days by first-order experience — small gaps, wide 95% CIs",
+             loc="left", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "03_repeat_by_first_experience.png"); plt.show()'''),
+    ("md", """\
+**Reading:** customers whose first order arrived late came back within 180 days less often (1.58% vs
+2.00%, −21% relative), and customers who gave 1–2 stars less often than those who gave 4–5 stars (1.68% vs 2.03%, p = 0.045). But
+the evidence is **borderline**: the pooled z-test gives p = 0.066 for lateness, and the unpooled 95% CI
+of the difference only just excludes zero. With a ~2% base rate, even a real effect is worth little in
+absolute repeat orders: lateness mainly costs the *review* and the first-order experience, not much repeat
+revenue. I would not size R$ impact on repeat purchases from this. Late customers also differ in region and category, so Thursday's
+analysis controls for those before calling any of this causal."""),
+    ("md", "## 5. What the SQL deep-dive adds"),
+    ("code", '''\
+transit = legs.set_index("leg").loc["carrier_transit"]
+w_sum = summary.loc["watchlist"]
+rj = routes.set_index("route").loc["SP → RJ"]
+findings = pd.DataFrame([
+    ("Delivery legs", f"{transit.share_of_excess_pct:.0f}% of the extra time of late orders is carrier transit "
+                      f"(late {transit.late_median_days:.1f} vs on time {transit.on_time_median_days:.1f} median days)"),
+    ("Seller deadline", f"missed shipping limit → {missed.late_pct:.1f}% late vs {ok.late_pct:.1f}%; "
+                        f"{missed.share_of_late_orders_pct:.1f}% of late orders"),
+    ("Routes", f"SP → RJ: {rj.share_of_orders_pct:.1f}% of orders, {rj.late_pct:.1f}% late, "
+               f"{rj.share_of_late_pct:.1f}% of all late orders"),
+    ("Seller scorecard", f"{len(wl)} of {len(sc)} scored sellers on the watchlist: "
+                         f"{w_sum.share_of_delivered_pct:.1f}% of deliveries, {w_sum.share_of_late_pct:.1f}% of late "
+                         f"orders, {w_sum.share_of_1star_pct:.1f}% of 1-star reviews"),
+    ("Split baskets", f"{split.share_of_multi_order_pct[:2].sum():.1f}% of multi-order customers ordered within "
+                      f"24 h only; true return rate {split.pct_of_all_customers.iloc[2]:.2f}%"),
+    ("First experience", f"180-day repeat {100*p1:.2f}% after a late first order vs {100*p0:.2f}% on time "
+                         f"(p = {pval:.3f})"),
+], columns=["area", "finding"])
+with pd.option_context("display.max_colwidth", 200):
+    display(findings)'''),
+    ("md", """\
+**Next — Thursday (statistics):** estimate the effect of lateness on review score with controls for state,
+category, seller and basket size (regression with robust standard errors, plus a matched comparison), and
+re-test the repeat-purchase gap with the same controls."""),
+]
+
+
 def build(cells, path: Path) -> None:
     nb = nbf.v4.new_notebook()
     nb.cells = [nbf.v4.new_markdown_cell(s) if k == "md" else nbf.v4.new_code_cell(s)
@@ -544,6 +847,7 @@ def build(cells, path: Path) -> None:
 NOTEBOOKS = {
     "01_data_quality.ipynb": NB01,
     "02_eda.ipynb": NB02,
+    "03_sql_deep_dive.ipynb": NB03,
 }
 
 if __name__ == "__main__":
