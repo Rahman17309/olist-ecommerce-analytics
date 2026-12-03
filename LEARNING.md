@@ -210,7 +210,7 @@ A: That 29% of "repeat customers" were split baskets — several orders within a
 seller. It is a definition problem, not a behaviour, and it would have inflated any loyalty or CLV
 analysis by about 40% (3.06% vs 2.16%).
 
-## Day 4 — Statistics: is it really the lateness? (3 Dec 2026)
+## Day 4 (Thu 3 Dec 2026) — statistics: is it really the lateness?
 
 ### What I did
 - Built an order-level analysis table in SQL (`sql/08_review_model_base.sql`): 95,560 reviewed, delivered
