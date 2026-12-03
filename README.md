@@ -4,8 +4,8 @@ End-to-end analysis of **~100k real marketplace orders** from Olist, Brazil's la
 marketplace: sales growth, delivery performance, customer reviews and seller quality — built with Python,
 DuckDB SQL and reproducible, executed notebooks.
 
-> Status: **in progress — Day 3 of 7 (2 Dec 2026): data quality, exploratory analysis and SQL deep-dive done.**
-> Next: statistics — the effect of late delivery on reviews, with controls.
+> Status: **in progress — Day 4 of 7 (3 Dec 2026): data quality, exploratory analysis, SQL deep-dive and statistics done.**
+> Next: an operations dashboard.
 
 ## The business problem
 
@@ -143,6 +143,44 @@ and peak-season capacity), then seller handling-time rules for the "late" part o
 listing and product quality for the "low reviews" sellers. Repeat-purchase revenue is too small and the
 effect too uncertain to be the headline.
 
+## Statistics: is it really the lateness? (Day 4)
+
+From [`notebooks/04_statistics.ipynb`](notebooks/04_statistics.ipynb), on 95,560 reviewed, delivered
+orders ([`sql/08_review_model_base.sql`](sql/08_review_model_base.sql)). Late orders differ from on-time
+ones before they ship — 55% vs 25% placed in peak months, 28% vs 43% bound for São Paulo, more often
+crossing state lines — so the raw 2-star gap could partly reflect *where and when* they were bought.
+Every control below describes the order before it ships, so none can be a consequence of the lateness.
+
+| Check | Result |
+|---|---|
+| Raw gap | −2.02 stars (bootstrap 95% CI −2.06 to −1.98); Welch and Mann-Whitney both p < 0.001 |
+| + month, customer & seller state, category, basket value, freight share, items, promised time | −1.98 stars |
+| + **seller fixed effects** (each seller compared with itself), seller-clustered SEs | **−1.94 stars (95% CI −1.99 to −1.89) — 96% of the raw gap survives** |
+| Matched comparison: same month × customer state × seller state × category | −1.92 stars on the 85% of late orders with a match |
+| Dose-response (same controls) | −0.82 stars at 1–3 days late, −1.99 at 4–7, −2.38 at 8–14; early delivery earns +0.17 to +0.30 |
+| 1-star reviews caused by lateness (logit, counterfactual prediction) | **2,984 of 9,313 — 32.0%** (95% interval 2,885–3,071); odds ratio 17.1 |
+| Stable across 2017 / 2018, single-item orders, customers outside SP | −1.88 (2017) to −2.015 (outside SP) stars |
+| Negative control: does "late" predict listing photos or description length? | No (p = 0.81 and 0.21) — no sign of a missed product-quality confounder |
+
+**The finding nobody asked for:** 74.5% of late orders were reviewed **before the parcel arrived** —
+Olist's survey goes out around the promised date. Those reviews are 66% 1-star; late orders reviewed after
+delivery are 19% 1-star. Using only after-delivery reviews the effect is −0.74 stars, but those are the
+least-late orders (median 2 days vs 9), so it is a lower bound. Most of the damage is done while the
+customer is waiting — which makes a proactive "revised date" message before the survey a cheap lever next
+to faster carriers.
+
+![Effect of a late delivery, model by model](images/04_effect_ladder.png)
+
+![Dose-response after controls](images/04_dose_response.png)
+
+![Review timing for late orders](images/04_review_timing.png)
+
+**Repeat purchase, re-tested with controls** ([`sql/09_first_order_repeat_base.sql`](sql/09_first_order_repeat_base.sql)):
+adjusted odds ratio 0.83 (95% CI 0.64–1.09, p = 0.18). With 3,924 late first orders the test could only
+detect a drop of about 0.60 pp (30%) at 80% power; detecting the observed 1.58% vs 2.00% gap would need
+about 15,400 customers per group. So: under-powered, not "no effect" — it stays out of Saturday's headline
+sizing and appears only as an upside scenario.
+
 ## Project structure
 
 ```
@@ -150,10 +188,11 @@ src/download_data.py    pinned, hash-verified download of the raw CSVs
 src/clean.py            32 DQ rules -> data/clean/*.parquet, dq_log.csv, validation_report.csv, quarantine
 src/build_notebooks.py  writes the notebooks from source cells
 src/run_notebooks.py    executes every notebook with nbclient (outputs are real)
-sql/                    7 commented DuckDB queries used by notebook 03
+sql/                    9 commented DuckDB queries used by notebooks 03 and 04
 notebooks/01_data_quality.ipynb
 notebooks/02_eda.ipynb  growth, category mix, delivery by month/state, reviews vs lateness, sellers, retention
 notebooks/03_sql_deep_dive.ipynb  delivery legs, routes, seller scorecard, cohorts, repeat vs first experience
+notebooks/04_statistics.ipynb     effect of lateness on reviews: controls, seller FE, matching, dose-response, robustness, power
 docs/data_dictionary.md
 images/                 charts saved by the notebooks
 run_all.sh              one-command rebuild
@@ -173,7 +212,7 @@ pip install -r requirements.txt
 | Mon | Problem, data dictionary, verified download, data-quality pipeline | ✅ |
 | Tue | EDA and first findings | ✅ |
 | Wed | SQL deep-dive: delivery legs, routes, seller scorecard, cohorts (CTEs + window functions) | ✅ |
-| Thu | Statistics: effect of late delivery on review score, with proper tests and controls | |
+| Thu | Statistics: effect of late delivery on review score, with proper tests and controls | ✅ |
 | Fri | Dashboard | |
 | Sat | R$ impact sizing, recommendations, case study | |
 | Sun | Final write-up, interview Q&A, fresh-clone check | |
