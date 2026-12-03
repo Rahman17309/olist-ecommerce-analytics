@@ -209,3 +209,96 @@ last month) so they aren't read as zero retention.
 A: That 29% of "repeat customers" were split baskets — several orders within an hour, usually one per
 seller. It is a definition problem, not a behaviour, and it would have inflated any loyalty or CLV
 analysis by about 40% (3.06% vs 2.16%).
+
+## Day 4 — Statistics: is it really the lateness? (3 Dec 2026)
+
+### What I did
+- Built an order-level analysis table in SQL (`sql/08_review_model_base.sql`): 95,560 reviewed, delivered
+  orders with only *pre-shipment* controls — month, customer and seller state, category, basket value,
+  freight share, items, sellers, promised days.
+- Checked balance first: late orders are very different before they ship (peak months SMD 0.63, São Paulo
+  −0.32, Rio +0.29), so the raw 2-star gap needed adjusting.
+- Ran a regression ladder (raw → month → geography → product & basket → seller fixed effects) with
+  seller-clustered standard errors. The effect moved from −2.02 to −1.94 stars: 96% of the gap survives.
+- Cross-checked with coarsened exact matching (same month × customer state × seller state × category):
+  −1.92 stars on 85% of late orders.
+- Estimated a dose-response curve with the same controls, and used a logistic model with counterfactual
+  prediction to count the 1-star reviews caused by lateness: 2,984 of 9,313 (32.0%), with an interval from
+  1,000 draws of the coefficients.
+- Found that 74.5% of late orders were reviewed before the parcel arrived, and tested robustness by year,
+  basket type, region and review timing, plus a negative-control outcome (listing photos/description).
+- Re-tested Day 3's repeat-purchase gap with controls (OR 0.83, p = 0.18) and ran a power analysis: the
+  test could only detect a ~30% relative drop.
+- Two fixes along the way: rare states and categories made the logistic models fail to converge (a seller
+  state with 8 orders and zero 1-star reviews → perfect separation), so I pooled levels below a size
+  threshold and added `assert converged` so a silent non-convergence can't reach the README.
+
+### Key concepts
+- **Confounding and balance.** A confounder affects both the "treatment" (late) and the outcome (stars).
+  Standardised mean differences (|SMD| > 0.1 = imbalanced) show *which* variables need adjusting, in a
+  unit-free way that, unlike a p-value, doesn't depend on sample size.
+- **Only control for pre-treatment variables.** Delivery time or carrier date are *consequences* of
+  lateness; controlling for them would "explain away" the effect (bad control / post-treatment bias).
+- **Fixed effects.** Seller fixed effects compare each seller with itself, removing everything stable
+  about the seller (product quality, packaging, listing accuracy). Estimated by demeaning within seller
+  (Frisch–Waugh–Lovell theorem) instead of building 2,900 dummy columns.
+- **Clustered standard errors.** Orders from one seller are correlated; treating them as independent
+  understates uncertainty. Clustering by seller fixes the standard errors, not the coefficient.
+- **Coarsened exact matching / ATT.** Compare late orders only with on-time orders in the same cell; weight
+  controls by n_late / n_on per cell. Makes no linearity assumption, but can't match on everything — so
+  check balance on what wasn't matched (promised days stayed ~2 days apart).
+- **Dose-response** is one of the classic signs of a causal effect (Bradford Hill): the more late, the
+  worse — until a floor effect at 1 star.
+- **Attributable cases via counterfactual prediction.** Predict P(1★) for each late order as is, and with
+  late = 0; the summed difference is the number of 1-star reviews lateness accounts for. Odds ratios
+  (17.1 here) are hard to explain to a business; counts are not.
+- **Negative-control outcome.** Something the treatment cannot affect (listing photos). A non-zero
+  "effect" would reveal hidden confounding; a zero is reassuring (not proof).
+- **Selection in robustness checks.** "Reviews written after delivery only" isn't a random subset of late
+  orders — they're the least late (median 2 vs 9 days) — so it gives a lower bound, not the true effect.
+- **Power and minimum detectable effect.** A non-significant result only means "no effect" if the test
+  could have seen one. Here the MDE was 0.60 pp on a 2.00% base, larger than the gap observed.
+
+### Interview Q&A
+
+**Q: Late orders get 2 stars less. How do you know it's the lateness and not something else?**
+A: I listed what else differs between late and on-time orders *before* shipping — month, destination,
+seller, category, basket — checked balance with standardised mean differences, then controlled for all of
+it in a regression with seller fixed effects and seller-clustered standard errors. The effect only moved
+from −2.02 to −1.94 stars. A matched comparison gave −1.92, there's a clear dose-response, it holds in both
+years and outside São Paulo, and a negative-control outcome showed no hidden product-quality difference.
+It's still observational, so I'd call it strong evidence rather than proof; an experiment (e.g. proactive
+delay messages to a random half of at-risk orders) would settle the communication part.
+
+**Q: Why not control for delivery time as well?**
+A: Because delivery time is part of *how* an order becomes late — it's on the causal path. Controlling for
+it would compare late and on-time orders with the same delivery time, which removes most of the effect
+I'm trying to measure. Controls should be things fixed before the treatment happens.
+
+**Q: What are fixed effects and why cluster standard errors?**
+A: Seller fixed effects give every seller its own intercept, so the late coefficient is estimated only from
+variation *within* a seller: its late orders vs its own on-time orders. That rules out "bad sellers are
+both slow and get bad reviews". Clustering is separate: it corrects the standard errors for orders from
+the same seller being correlated. Without it, the confidence interval would be too narrow.
+
+**Q: How would you explain the effect to an operations manager?**
+A: Not as an odds ratio. "About a third of all our 1-star reviews — roughly 3,000 out of 9,300 — would not
+have happened if those orders had arrived on time. One to three days late already costs most of a star."
+Then the practical twist: three in four late orders are reviewed before the parcel arrives, so warning the
+customer before the survey is a cheap fix to test.
+
+**Q: Your repeat-purchase effect isn't significant. Does lateness not affect loyalty?**
+A: I can't say that. A power analysis showed that with 3,924 late first orders the test could only detect
+a drop of about 30% in a 2% repeat rate; the observed gap was about 21%. Detecting it would need ~15,400
+customers per group. So the honest answer is "under-powered": I leave it out of the headline business case
+and show it as an upside scenario.
+
+**Q: Your logistic model didn't converge at first. What happened?**
+A: Perfect separation: a seller state with 8 orders and no 1-star reviews, so its coefficient ran towards
+minus infinity. I pooled levels with fewer than 100 orders (1,000 customers for the 2% repeat outcome) into
+"other", and added an assertion on convergence so a silent failure can't produce numbers in the report.
+
+**Q: When would you use matching instead of regression?**
+A: Matching is more transparent and doesn't assume a linear, additive model; regression handles many
+continuous controls at once. I use one as the main estimate and the other as a check. Here they agreed
+(−1.94 vs −1.92); if they had disagreed, that would have told me the model's functional form mattered.
