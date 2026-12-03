@@ -7,3 +7,4 @@ scipy>=1.11
 nbclient>=0.10
 nbformat>=5.9
 ipykernel>=6.29
+statsmodels>=0.14

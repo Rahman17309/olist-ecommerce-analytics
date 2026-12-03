@@ -835,6 +835,447 @@ re-test the repeat-purchase gap with the same controls."""),
 ]
 
 
+# ---------------------------------------------------------------- 04 · Statistics
+NB04 = [
+    ("md", """\
+# 04 · Statistics: how much does a late delivery cost in review score — and is it really the lateness?
+
+Day 2 showed that late orders average about 2 stars less than on-time ones. That is a *raw* gap: late
+orders are also more often bound for distant states, placed in peak months and in certain categories,
+each of which might lower reviews on its own. Before Saturday puts an R$ figure on fixing delivery, this
+notebook checks how much of the gap survives once those differences are held fixed.
+
+**Questions**
+1. What is the raw gap, and is it statistically solid?
+2. Do late and on-time orders differ on things that could also drive reviews (balance check)?
+3. How big is the effect after controls — month, geography, product, basket, promised time and **each
+   seller's own baseline** (seller fixed effects) — with seller-clustered standard errors?
+4. Does a matched comparison (like-for-like orders) agree with the regression?
+5. How does the effect grow with days late, and how many 1-star reviews does lateness account for?
+6. Robustness: review timing, years, a negative-control outcome.
+7. Re-test Day 3's repeat-purchase gap with controls, and check whether the test had the power to see it.
+
+Analysis table: [`sql/08_review_model_base.sql`](../sql/08_review_model_base.sql) (one row per reviewed,
+delivered, in-window order). All controls describe the order *before* it ships, so none of them can be a
+consequence of the lateness."""),
+    ("code", SETUP + '''\
+from IPython.display import Markdown, display
+import numpy as np
+from scipy import stats
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+import patsy
+
+SQL = ROOT / "sql"
+rng = np.random.default_rng(42)
+
+def show_sql(name):
+    display(Markdown(f"`sql/{name}`\\n```sql\\n{(SQL / name).read_text().strip()}\\n```"))
+
+def run_sql(name):
+    return con.sql((SQL / name).read_text()).df()'''),
+    ("md", "## 1. The analysis table"),
+    ("code", 'show_sql("08_review_model_base.sql")'),
+    ("code", '''\
+df = run_sql("08_review_model_base.sql")
+# Rare categories would get unstable dummies: pool those with < 100 orders.
+cat_n = df["category"].value_counts()
+df["cat"] = df["category"].where(df["category"].map(cat_n) >= 100, "other (<100 orders)")
+# Same for states with < 100 orders (e.g. 8 orders from sellers in PA, none rated 1 star, which makes the
+# logistic model's coefficient for that state run off to infinity).
+for raw_col, col in [("cust_state", "cstate"), ("seller_state", "sstate")]:
+    n = df[raw_col].value_counts()
+    df[col] = df[raw_col].where(df[raw_col].map(n) >= 100, "other (<100 orders)")
+df["log_gmv"] = np.log(df["gmv"])
+df["freight_share"] = df["freight"] / (df["gmv"] + df["freight"])
+df["multi_seller"] = (df["n_sellers"] > 1).astype(int)
+
+# Grain and definition checks
+assert df["order_id"].is_unique
+assert ((df["days_late"] > 0) == (df["late"] == 1)).all(), "late must mean delivered after the promised date"
+print(f"states pooled into 'other': customers {(df.cstate.str.startswith('other')).sum():,} orders, "
+      f"sellers {(df.sstate.str.startswith('other')).sum():,} orders")
+print(f"orders: {len(df):,} · late: {df.late.sum():,} ({df.late.mean():.2%}) · sellers: {df.seller_id.nunique():,}"
+      f" · categories: {df.category.nunique()} ({df.cat.nunique()} after pooling) · months: {df.ym.nunique()}")'''),
+    ("md", "## 2. The raw gap"),
+    ("code", '''\
+g = df.groupby("late")
+raw = pd.DataFrame({"orders": g.size(), "mean_stars": g.review_score.mean(),
+                    "pct_1_star": g.one_star.mean() * 100,
+                    "pct_5_star": g.review_score.apply(lambda s: (s == 5).mean() * 100)}).round(3)
+raw.index = ["on time", "late"]
+display(raw)
+
+on, late = df.loc[df.late == 0, "review_score"], df.loc[df.late == 1, "review_score"]
+t = stats.ttest_ind(late, on, equal_var=False)
+u = stats.mannwhitneyu(late, on)
+# Bootstrap the difference in means (2,000 resamples, each group resampled separately)
+boot = np.array([rng.choice(late.values, len(late)).mean() - rng.choice(on.values, len(on)).mean()
+                 for _ in range(2000)])
+diff = late.mean() - on.mean()
+print(f"difference: {diff:.3f} stars · bootstrap 95% CI {np.percentile(boot, 2.5):.3f} to "
+      f"{np.percentile(boot, 97.5):.3f}")
+print(f"Welch t = {t.statistic:.1f}, p = {t.pvalue:.1e} · Mann-Whitney p = {u.pvalue:.1e} "
+      f"(scores are 1–5 ordinal, so a rank test is the assumption-light check)")
+print(f"Cohen's d = {diff / np.sqrt((on.var() + late.var()) / 2):.2f}")'''),
+    ("md", """\
+The gap is about two stars and far beyond chance. The question is not *whether* late orders get worse
+reviews but how much of that is the lateness itself.
+
+## 3. Balance: are late orders different before they ship?
+
+Standardised mean difference (SMD) = difference in means divided by the pooled standard deviation.
+A common rule of thumb treats |SMD| > 0.1 as a meaningful imbalance that a comparison must adjust for."""),
+    ("code", '''\
+def smd(col):
+    a, b = df.loc[df.late == 1, col].astype(float), df.loc[df.late == 0, col].astype(float)
+    return (a.mean() - b.mean()) / np.sqrt((a.var() + b.var()) / 2)
+
+top_states = ["SP", "RJ", "MG", "BA"]
+for s in top_states:
+    df[f"cust_{s}"] = (df.cust_state == s).astype(int)
+df["peak_month"] = df.ym.isin(["2017-11", "2017-12", "2018-02", "2018-03"]).astype(int)
+bal_cols = ["promised_days", "log_gmv", "freight_share", "n_items", "multi_seller", "same_state",
+            "peak_month"] + [f"cust_{s}" for s in top_states]
+balance = pd.DataFrame({
+    "on_time_mean": [df.loc[df.late == 0, c].mean() for c in bal_cols],
+    "late_mean": [df.loc[df.late == 1, c].mean() for c in bal_cols],
+    "smd": [smd(c) for c in bal_cols]}, index=bal_cols).round(3)
+balance["imbalanced"] = balance.smd.abs() > 0.1
+balance.sort_values("smd", key=abs, ascending=False)'''),
+    ("md", """\
+Late orders are clearly different before they ship: more often to Rio and the North-East and less often
+within São Paulo, more often outside the customer's state, and more often placed in peak months. Any of
+these could lower reviews by itself (a customer in a remote state may be harder to please regardless), so
+the raw gap is not yet the effect of lateness.
+
+## 4. Regression ladder: adding controls step by step
+
+Linear probability / OLS on the 1–5 score, so the coefficient on `late` reads directly as *stars*.
+Standard errors are **clustered by seller**: orders from the same seller share packaging, listings and
+handling, so they are not independent, and ordinary standard errors would be too small.
+
+The last model adds **seller fixed effects**: each seller is compared only with itself (its late orders vs
+its own on-time orders), which removes everything stable about a seller — product quality, listing
+accuracy, customer service. It is estimated by demeaning every variable within seller
+(Frisch–Waugh–Lovell), which gives the same coefficient as 2,900 seller dummies without building them."""),
+    ("code", '''\
+groups = pd.factorize(df.seller_id)[0]
+specs = {
+    "M0 raw": "review_score ~ late",
+    "M1 + month": "review_score ~ late + C(ym)",
+    "M2 + geography": "review_score ~ late + C(ym) + C(cstate) + C(sstate) + same_state",
+    "M3 + product & basket": ("review_score ~ late + C(ym) + C(cstate) + C(sstate) + same_state"
+                              " + C(cat) + log_gmv + freight_share + n_items + multi_seller + promised_days"),
+}
+rows, fits = [], {}
+for name, f in specs.items():
+    m = smf.ols(f, data=df).fit(cov_type="cluster", cov_kwds={"groups": groups})
+    fits[name] = m
+    lo, hi = m.conf_int().loc["late"]
+    rows.append({"model": name, "late_effect_stars": m.params["late"], "ci_low": lo, "ci_high": hi,
+                 "se": m.bse["late"], "n_params": len(m.params), "r2": m.rsquared})
+
+def within(formula, data, by):
+    """Seller fixed effects via demeaning (FWL). Returns the fitted model on demeaned data."""
+    y, X = patsy.dmatrices(formula, data, return_type="dataframe")
+    X = X.drop(columns="Intercept")
+    key = data.loc[y.index, by].values
+    yd = y - y.groupby(key).transform("mean")
+    Xd = X - X.groupby(key).transform("mean")
+    Xd = Xd.loc[:, Xd.abs().sum() > 1e-9]          # drop columns with no within-seller variation
+    return sm.OLS(yd, Xd).fit(cov_type="cluster", cov_kwds={"groups": pd.factorize(key)[0]})
+
+m4 = within(specs["M3 + product & basket"], df, "seller_id")
+lo, hi = m4.conf_int().loc["late"]
+rows.append({"model": "M4 + seller fixed effects", "late_effect_stars": m4.params["late"], "ci_low": lo,
+             "ci_high": hi, "se": m4.bse["late"], "n_params": len(m4.params) + df.seller_id.nunique(),
+             "r2": np.nan})
+ladder = pd.DataFrame(rows).set_index("model").round(3)
+ladder["share_of_raw_gap_pct"] = (ladder.late_effect_stars / ladder.late_effect_stars.iloc[0] * 100).round(1)
+ladder'''),
+    ("code", '''\
+fig, ax = plt.subplots(figsize=(10, 3.4))
+yy = np.arange(len(ladder))[::-1]
+ax.errorbar(ladder.late_effect_stars, yy, xerr=[ladder.late_effect_stars - ladder.ci_low,
+            ladder.ci_high - ladder.late_effect_stars], fmt="o", color=BAD, capsize=4)
+for yi, v in zip(yy, ladder.late_effect_stars):
+    ax.text(v, yi + .22, f"{v:.2f}", ha="center", fontsize=8, color=INK)
+ax.set_yticks(yy, ladder.index)
+ax.set_xlim(ladder.ci_low.min() - .15, ladder.ci_high.max() + .15)
+ax.set_ylim(-.6, len(ladder) - .3)
+ax.set_xlabel("effect of a late delivery on review score (stars), 95% CI, seller-clustered")
+ax.set_title("The ~2-star penalty survives every control, including each seller's own baseline",
+             loc="left", color=INK, fontweight="bold")
+fig.tight_layout(); fig.savefig(IMG / "04_effect_ladder.png"); plt.show()'''),
+    ("md", """\
+Adding controls barely moves the estimate: from −2.02 to −1.94 stars, and every interval overlaps. The
+imbalances in section 3 are real but they are not what drives the review gap. Seller fixed effects matter
+most conceptually — even comparing a seller's late orders with *its own* on-time orders, the penalty is
+almost the full two stars.
+
+## 5. Matched comparison (coarsened exact matching)
+
+A regression assumes the controls enter linearly and additively. A matched comparison makes no such
+assumption: compare each late order only with on-time orders from the **same month, same customer state,
+same seller state and same product category**, then average the within-cell differences over the late
+orders (the effect *on the late orders*, ATT). Cells with no on-time match are dropped and counted."""),
+    ("code", '''\
+keys = ["ym", "cust_state", "seller_state", "cat"]
+cell = df.groupby(keys).late.agg(n_late="sum", n="size").reset_index()
+cell["n_on"] = cell.n - cell.n_late
+ok = cell[(cell.n_late > 0) & (cell.n_on > 0)]
+mt = df.merge(ok[keys + ["n_late", "n_on"]], on=keys)
+# CEM weights: late orders weight 1, on-time orders weight n_late / n_on of their cell
+mt["w"] = np.where(mt.late == 1, 1.0, mt.n_late / mt.n_on)
+mt["cell_id"] = pd.factorize(mt[keys].astype(str).agg("|".join, axis=1))[0]
+cem = smf.wls("review_score ~ late", data=mt, weights=mt.w).fit(
+    cov_type="cluster", cov_kwds={"groups": mt.cell_id})
+lo, hi = cem.conf_int().loc["late"]
+print(f"late orders matched: {int(mt.late.sum()):,} of {int(df.late.sum()):,} "
+      f"({mt.late.sum() / df.late.sum():.1%}) in {len(ok):,} cells")
+print(f"ATT (matched): {cem.params['late']:.3f} stars, 95% CI {lo:.3f} to {hi:.3f}")
+# Balance after matching on a variable that was NOT matched on: promised days and basket value
+for c in ["promised_days", "log_gmv", "freight_share"]:
+    a = np.average(mt.loc[mt.late == 1, c]); b = np.average(mt.loc[mt.late == 0, c], weights=mt.loc[mt.late == 0, "w"])
+    print(f"  {c:>14}: late {a:.3f} vs weighted on-time {b:.3f}")'''),
+    ("md", """\
+The matched estimate agrees with the regression. Matching on month and route does not balance promised
+time (late orders were promised about two days less), which is why the regression, which controls for it,
+is the main estimate and matching is the check.
+
+## 6. Dose-response with controls, and the 1-star share
+
+If lateness causes the low reviews, the penalty should grow with the number of days late. Reference
+group: on-time orders delivered 0–7 days before the promised date. Same controls and seller fixed
+effects as M4. Early deliveries are included as a check: they should not look like a *penalty*."""),
+    ("code", '''\
+bins = [-np.inf, -15, -8, 0, 3, 7, 14, np.inf]
+labels = ["15+ d early", "8–14 d early", "0–7 d early (ref)", "1–3 d late", "4–7 d late",
+          "8–14 d late", "15+ d late"]
+df["lateness"] = pd.cut(df.days_late, bins=bins, labels=labels, right=True)
+assert df.lateness.notna().all()
+f_dose = specs["M3 + product & basket"].replace(
+    "late +", 'C(lateness, Treatment("0–7 d early (ref)")) +')
+md = within(f_dose, df, "seller_id")
+dose = (pd.DataFrame({"effect_stars": md.params, "lo": md.conf_int()[0], "hi": md.conf_int()[1]})
+        .filter(like="lateness", axis=0))
+dose.index = [i.split("[T.")[1].rstrip("]") for i in dose.index]
+dose = dose.reindex([l for l in labels if "ref" not in l])
+dose["orders"] = df.lateness.value_counts().reindex(dose.index)
+dose["raw_mean_stars"] = df.groupby("lateness", observed=True).review_score.mean().reindex(dose.index)
+print(f"reference group mean: {df.loc[df.lateness == labels[2], 'review_score'].mean():.3f} stars "
+      f"({(df.lateness == labels[2]).sum():,} orders)")
+dose.round(3)'''),
+    ("code", '''\
+fig, ax = plt.subplots(figsize=(10, 3.8))
+x = np.arange(len(dose))
+col = [MUTED if "early" in i else BAD for i in dose.index]
+ax.bar(x, dose.effect_stars, color=col)
+ax.errorbar(x, dose.effect_stars, yerr=[dose.effect_stars - dose.lo, dose.hi - dose.effect_stars],
+            fmt="none", ecolor=INK, capsize=3, lw=1)
+for xi, v, n in zip(x, dose.effect_stars, dose.orders):
+    ax.text(xi, v - .12 if v < 0 else v + .04, f"{v:+.2f}\\n{n:,} orders", ha="center",
+            va="top" if v < 0 else "bottom", fontsize=8, color=INK)
+ax.axhline(0, color=INK, lw=.8)
+ax.set_xticks(x, dose.index)
+ax.set_ylim(min(dose.lo.min() - .5, -3), .85)
+ax.set_ylabel("stars vs on time (0–7 d early)")
+ax.set_title("Each extra week late costs more stars — after controls and seller fixed effects",
+             loc="left", color=INK, fontweight="bold")
+fig.tight_layout(); fig.savefig(IMG / "04_dose_response.png"); plt.show()'''),
+    ("md", """\
+A clear dose-response: one to three days late already costs most of a star, a week late costs two, and
+beyond that the score has nowhere left to fall (most reviews are already 1 star). Early delivery earns a
+small bonus over arriving just before the deadline — the promise matters, not just the speed.
+
+**How many 1-star reviews does lateness account for?** A logistic model of *1-star yes/no* with the M3
+controls. For each late order, predict the probability of a 1-star review as it is, and again with
+`late` switched off; the sum of the differences is the number of 1-star reviews attributable to
+lateness. The uncertainty comes from 1,000 draws of the coefficients from their (seller-clustered)
+sampling distribution."""),
+    ("code", '''\
+f_logit = specs["M3 + product & basket"].replace("review_score ~", "one_star ~")
+lg = smf.logit(f_logit, data=df).fit(disp=0, maxiter=200, cov_type="cluster", cov_kwds={"groups": groups})
+L = df[df.late == 1]
+X = pd.DataFrame(lg.model.exog, columns=lg.model.exog_names, index=lg.model.data.row_labels)
+assert lg.mle_retvals["converged"]
+X1 = X.loc[L.index]
+X0 = X1.copy(); X0["late"] = 0
+draws = rng.multivariate_normal(lg.params.values, lg.cov_params().values, size=1000)
+p1, p0 = 1 / (1 + np.exp(-X1.values @ draws.T)), 1 / (1 + np.exp(-X0.values @ draws.T))
+attrib = (p1 - p0).sum(axis=0)
+point = float((lg.predict(L) - 1 / (1 + np.exp(-(X0.values @ lg.params.values)))).sum())
+n1 = int(df.one_star.sum())
+print(f"odds ratio for late: {np.exp(lg.params['late']):.2f} "
+      f"(95% CI {np.exp(lg.conf_int().loc['late', 0]):.2f}–{np.exp(lg.conf_int().loc['late', 1]):.2f})")
+print(f"1-star rate among late orders: actual {L.one_star.mean():.1%}, predicted if on time "
+      f"{(1 / (1 + np.exp(-(X0.values @ lg.params.values)))).mean():.1%}")
+print(f"1-star reviews attributable to lateness: {point:,.0f} "
+      f"(95% interval {np.percentile(attrib, 2.5):,.0f}–{np.percentile(attrib, 97.5):,.0f}) "
+      f"of {n1:,} 1-star reviews = {point / n1:.1%} of all 1-star reviews")'''),
+    ("md", """\
+## 7. Robustness
+
+**(a) Review timing.** Olist sends the review survey around the promised date. For a late order, that
+means the customer is often asked for a review *before the parcel arrives* — and the score then rates the
+wait, not the product."""),
+    ("code", '''\
+timing = df.groupby("late").agg(orders=("order_id", "size"),
+                                pct_review_before_delivery=("review_before_delivery", "mean"))
+timing["pct_review_before_delivery"] *= 100
+timing.index = ["on time", "late"]
+display(timing.round(2))
+late_split = (df[df.late == 1].groupby("review_before_delivery")
+              .agg(orders=("order_id", "size"), mean_stars=("review_score", "mean"),
+                   pct_1_star=("one_star", "mean"), median_days_late=("days_late", "median")))
+late_split["pct_1_star"] *= 100
+late_split.index = ["late, reviewed after delivery", "late, reviewed before delivery"]
+late_split.round(3)'''),
+    ("code", '''\
+grp = np.select([df.late == 0, ~df.review_before_delivery], ["On time", "Late · reviewed after delivery"],
+                "Late · reviewed BEFORE delivery")
+dist = pd.crosstab(grp, df.review_score, normalize="index").mul(100)
+dist = dist.reindex(["On time", "Late · reviewed after delivery", "Late · reviewed BEFORE delivery"])
+n_grp = pd.Series(grp).value_counts()
+colors = ["#dc2626", "#f97316", "#d1d5db", "#93c5fd", "#2563eb"]
+fig, ax = plt.subplots(figsize=(10, 3.2))
+left = np.zeros(len(dist))
+for s, c in zip(range(1, 6), colors):
+    ax.barh(dist.index[::-1], dist[s].values[::-1], left=left[::-1], color=c, label=f"{s}★")
+    for yi, (l, v) in enumerate(zip(left[::-1], dist[s].values[::-1])):
+        if v >= 6:
+            ax.text(l + v / 2, yi, f"{v:.0f}%", ha="center", va="center", fontsize=8,
+                    color="white" if s in (1, 5) else INK)
+    left = left + dist[s].values
+ax.set_yticks(range(3), [f"{i}\\n({n_grp[i]:,} orders)" for i in dist.index[::-1]])
+ax.set_xlim(0, 100); ax.xaxis.set_major_formatter(mtick.PercentFormatter())
+ax.legend(ncol=5, loc="lower center", bbox_to_anchor=(.5, -.42), frameon=False)
+ax.set_title("3 in 4 late orders are reviewed before the parcel arrives — and those are the 1-star ones",
+             loc="left", color=INK, fontweight="bold")
+ax.grid(False)
+fig.tight_layout(); fig.savefig(IMG / "04_review_timing.png", bbox_inches="tight"); plt.show()'''),
+    ("md", """\
+Re-estimate the main model (M4) on orders whose review was written on or after the delivery date only.
+If the effect were purely "I haven't got it yet", it would vanish here."""),
+    ("code", '''\
+rob = []
+def add(name, data):
+    m = within(specs["M3 + product & basket"], data, "seller_id")
+    lo, hi = m.conf_int().loc["late"]
+    rob.append({"check": name, "orders": len(data), "late_orders": int(data.late.sum()),
+                "effect_stars": m.params["late"], "ci_low": lo, "ci_high": hi})
+
+add("main (M4)", df)
+add("reviews written after delivery only", df[~df.review_before_delivery])
+add("2017 orders", df[df.yr == 2017])
+add("2018 orders", df[df.yr == 2018])
+add("single-item, single-seller orders", df[(df.n_items == 1) & (df.n_sellers == 1)])
+add("customers outside SP", df[df.cust_state != "SP"])
+robust = pd.DataFrame(rob).set_index("check").round(3)
+robust'''),
+    ("md", """\
+**Reading the robustness table.** The effect is stable across years, for simple one-item baskets and
+outside São Paulo. It shrinks to well under half when only reviews written after delivery are kept — but
+that subset is not a random slice of late orders: they are the *least* late ones (the parcel beat the
+survey), as the median days late above shows. So this is a lower bound, not proof that the "real" effect
+is smaller. Either way, the operational reading is the same: **most of the damage is done while the
+customer is still waiting**, which makes proactive communication (a revised date, an apology before the
+survey) a cheap lever alongside faster delivery."""),
+    ("md", """\
+**(b) Negative control.** Lateness cannot change a product's listing, which was written before the order.
+If `late` still "predicts" the number of photos or the description length after the same controls, the
+controls are missing something that drives both. A coefficient near zero is reassuring."""),
+    ("code", '''\
+neg = []
+for col in ["photos", "desc_len"]:
+    d = df.dropna(subset=[col]).copy()
+    d["z"] = (d[col] - d[col].mean()) / d[col].std()
+    m = within(specs["M3 + product & basket"].replace("review_score ~", "z ~"), d, "seller_id")
+    lo, hi = m.conf_int().loc["late"]
+    neg.append({"outcome (standardised)": col, "late_coef_sd": m.params["late"], "ci_low": lo,
+                "ci_high": hi, "p": m.pvalues["late"]})
+pd.DataFrame(neg).round(3)'''),
+    ("md", """\
+Both coefficients are close to zero and not significant: late and on-time orders do not differ in
+listing quality once the controls are in, which is what we want to see.
+
+## 8. Repeat purchase, revisited with controls and a power check
+
+Day 3 found a 180-day repeat rate of 1.58% after a late first order vs 2.00% on time (p = 0.066). Here
+the same comparison is adjusted for the first order's month, state, category, basket value and promised
+time — and, because "not significant" is not the same as "no effect", the minimum effect the data could
+have detected is computed."""),
+    ("code", 'show_sql("09_first_order_repeat_base.sql")'),
+    ("code", '''\
+rp = run_sql("09_first_order_repeat_base.sql")
+rp["log_gmv"] = np.log(rp.gmv)
+rc = rp.category.value_counts()
+# With a ~2% outcome, a level needs far more customers to contain any repeaters at all (a level with
+# none breaks the logistic fit), so pool categories and states with < 1,000 customers here.
+rp["cat"] = rp.category.where(rp.category.map(rc) >= 1000, "other (<1,000 customers)")
+sn = rp.cust_state.value_counts()
+rp["cstate"] = rp.cust_state.where(rp.cust_state.map(sn) >= 1000, "other (<1,000 customers)")
+print(f"levels kept: {rp.cat.nunique()} categories, {rp.cstate.nunique()} states")
+print(rp.groupby("late").repeat_180d.agg(customers="size", repeat_rate="mean").round(4))
+f_rep = "repeat_180d ~ late + C(ym) + C(cstate) + C(cat) + log_gmv + promised_days"
+lr = smf.logit(f_rep, data=rp).fit(disp=0, maxiter=200, cov_type="HC1")
+assert lr.mle_retvals["converged"]
+ame = lr.get_margeff(at="overall").summary_frame().loc["late"]
+print(f"adjusted odds ratio: {np.exp(lr.params['late']):.2f} "
+      f"(95% CI {np.exp(lr.conf_int().loc['late', 0]):.2f}–{np.exp(lr.conf_int().loc['late', 1]):.2f}), "
+      f"p = {lr.pvalues['late']:.3f}")
+print(f"average marginal effect: {ame['dy/dx'] * 100:+.2f} pp "
+      f"(95% CI {ame.iloc[4] * 100:+.2f} to {ame.iloc[5] * 100:+.2f} pp)")'''),
+    ("code", '''\
+from statsmodels.stats.power import NormalIndPower
+from statsmodels.stats.proportion import proportion_effectsize
+n_late, n_on = int(rp.late.sum()), int((rp.late == 0).sum())
+base = rp.loc[rp.late == 0, "repeat_180d"].mean()
+# Smallest drop in repeat rate that a two-sided 5% test would detect with 80% power at these sample sizes
+h = NormalIndPower().solve_power(nobs1=n_late, ratio=n_on / n_late, alpha=0.05, power=0.8)
+grid = np.linspace(base, 0, 4001)
+p_mde = grid[np.argmin(np.abs(np.abs(proportion_effectsize(grid, base)) - h))]
+print(f"on-time base rate {base:.2%}; late group n = {n_late:,}")
+print(f"minimum detectable late-group rate at 80% power: {p_mde:.2%} "
+      f"(a drop of {(base - p_mde) * 100:.2f} pp, or {(1 - p_mde / base):.0%} relative)")
+print(f"customers per group needed to detect the observed gap "
+      f"({rp.loc[rp.late == 1, 'repeat_180d'].mean():.2%} vs {base:.2%}) with 80% power: "
+      f"{NormalIndPower().solve_power(effect_size=abs(proportion_effectsize(rp.loc[rp.late == 1, 'repeat_180d'].mean(), base)), alpha=0.05, power=0.8):,.0f}")'''),
+    ("md", """\
+With ~3,900 late first orders, the test could only reliably detect a drop of about 30% in the repeat
+rate. The observed gap is smaller than that, so "not significant" here means **under-powered, not
+zero**. For Saturday's sizing, the repeat-purchase channel is left out of the headline and shown only as
+an upside scenario.
+
+## 9. Findings"""),
+    ("code", '''\
+m4row = ladder.loc["M4 + seller fixed effects"]
+findings = pd.DataFrame([
+    ("Raw gap", f"{diff:.2f} stars (bootstrap 95% CI {np.percentile(boot, 2.5):.2f} to {np.percentile(boot, 97.5):.2f})"),
+    ("After month, geography, product, basket, promised time and seller fixed effects",
+     f"{m4row.late_effect_stars:.2f} stars (95% CI {m4row.ci_low:.2f} to {m4row.ci_high:.2f}) — "
+     f"{m4row.share_of_raw_gap_pct:.0f}% of the raw gap"),
+    ("Matched comparison (same month × states × category)",
+     f"{cem.params['late']:.2f} stars on {int(mt.late.sum()):,} matched late orders"),
+    ("Dose-response", f"{dose.loc['1–3 d late', 'effect_stars']:+.2f} stars at 1–3 days late → "
+     f"{dose.loc['15+ d late', 'effect_stars']:+.2f} at 15+ days"),
+    ("1-star reviews attributable to lateness",
+     f"{point:,.0f} of {n1:,} ({point / n1:.1%}), 95% interval {np.percentile(attrib, 2.5):,.0f}–{np.percentile(attrib, 97.5):,.0f}"),
+    ("Late reviews written before the parcel arrived", f"{timing.loc['late', 'pct_review_before_delivery']:.1f}%"),
+    ("Effect using only reviews written after delivery",
+     f"{robust.loc['reviews written after delivery only', 'effect_stars']:.2f} stars"),
+    ("Repeat purchase after a late first order (adjusted)",
+     f"OR {np.exp(lr.params['late']):.2f}, p = {lr.pvalues['late']:.3f}; detectable drop at 80% power ≈ {(base - p_mde) * 100:.2f} pp"),
+], columns=["question", "answer"])
+with pd.option_context("display.max_colwidth", 140):
+    display(findings)'''),
+    ("md", """\
+**Next — Friday (dashboard):** one page for the operations team — delivery KPIs and the late-rate trend,
+the SP → RJ lane, the seller watchlist and the review penalty from this notebook."""),
+]
+
+
 def build(cells, path: Path) -> None:
     nb = nbf.v4.new_notebook()
     nb.cells = [nbf.v4.new_markdown_cell(s) if k == "md" else nbf.v4.new_code_cell(s)
@@ -848,6 +1289,7 @@ NOTEBOOKS = {
     "01_data_quality.ipynb": NB01,
     "02_eda.ipynb": NB02,
     "03_sql_deep_dive.ipynb": NB03,
+    "04_statistics.ipynb": NB04,
 }
 
 if __name__ == "__main__":
