@@ -323,7 +323,7 @@ continuous controls at once. I use one as the main estimate and the other as a c
   office furniture scores 3.77★ even when on time.
 - Checked the page with the exact plotly.js version the live site loads (2.35.2) and at phone width
   (no horizontal scroll at 390 px).
-- One fix along the way: the first AOV card divided GMV by *all* orders, including 775 with no items, so it
+- One fix along the way: the first AOV card divided GMV by *all* orders, including the 739 in-window orders with no items, so it
   would not have matched the R$137.68 in notebook 01. I added an `orders_with_items` count to the cube and a
   tie-out for AOV.
 
