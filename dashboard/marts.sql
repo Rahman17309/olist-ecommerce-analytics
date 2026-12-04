@@ -120,6 +120,8 @@ WITH c AS (
            COUNT(review_score) FILTER (WHERE is_late IS NOT NULL)         AS reviews,
            AVG(review_score) FILTER (WHERE is_late IS NOT NULL)           AS avg_review,
            AVG(review_score) FILTER (WHERE is_late = FALSE)               AS avg_review_on_time,
+           AVG(review_score) FILTER (WHERE is_late)                       AS avg_review_late,
+           COUNT(review_score) FILTER (WHERE is_late)                     AS reviews_late,
            COUNT(*) FILTER (WHERE is_late IS NOT NULL AND review_score = 1) AS one_star
     FROM dash_order_base WHERE category <> 'no items'
     GROUP BY category
