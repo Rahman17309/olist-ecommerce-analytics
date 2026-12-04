@@ -323,6 +323,10 @@ continuous controls at once. I use one as the main estimate and the other as a c
   office furniture scores 3.77★ even when on time.
 - Checked the page with the exact plotly.js version the live site loads (2.35.2) and at phone width
   (no horizontal scroll at 390 px).
+- Redesigned the first version, which reused last week's dashboard template and looked generic. The new page
+  is an editorial-style report built in d3: a brushable timeline, a Brazil tile map and a route matrix you click
+  to filter, a quadrant scatter for sellers and a dumbbell chart for categories. Its fonts and palette are its
+  own, and d3 and the fonts are inlined, so it is one file with no external requests.
 - One fix along the way: the first AOV card divided GMV by *all* orders, including the 739 in-window orders with no items, so it
   would not have matched the R$137.68 in notebook 01. I added an `orders_with_items` count to the cube and a
   tie-out for AOV.
@@ -371,6 +375,13 @@ are late. The diagnosis — routes, sellers, categories — sits on the next pag
 A: Not mainly. It scores 3.77★ even on orders that arrived on time, the lowest of categories with at least
 300 reviews, so the issue is the product or listing (assembly, damage, description). That goes to
 category management, not logistics. Splitting by on-time orders is a simple way to separate the two.
+
+**Q: Why build the charts by hand in d3 instead of using a charting library's defaults?**
+A: Defaults make every dashboard look the same, and they decide things a reader should not have to work around,
+such as dual axes and legends far from the data. Drawing the charts myself let me put labels on the data, add
+the interactions this audience needs (brush a period, click a state or a route), and design the page around the
+story: promise, where it breaks, who to call, and what is not a delivery problem. The numbers still come from
+the same SQL marts and tie-out checks, so the look changed but the logic did not.
 
 **Q: How would you move this into Power BI?**
 A: The marts are already exported as CSVs at the right grain. I'd load the cube as the fact table with

@@ -189,20 +189,25 @@ sizing and appears only as an upside scenario.
 [`dashboard/olist_ops_dashboard.html`](dashboard/olist_ops_dashboard.html) (one self-contained file) ·
 walk-through: [`notebooks/05_dashboard.ipynb`](notebooks/05_dashboard.ipynb)
 
-Four pages, laid out like a Power BI report, for the Head of Marketplace Operations:
+One scrolling report in four chapters, written for the Head of Marketplace Operations. Filtering is done by
+clicking the charts rather than with dropdowns:
 
-| Page | What it answers |
-|---|---|
-| **Overview** | Slicers for month range, customer state and seller state. Eight KPI cards, orders and late rate by month, late rate by customer state, review score and 1-star share by days late |
-| **Routes** | Seller state × customer state late-rate matrix, Pareto of late orders over 408 routes, top 15 lanes |
-| **Sellers** | The Day-3 scorecard as a scatter (late rate vs shrunk review, bubble = GMV) and a filterable watchlist table with CSV export |
-| **Categories** | GMV Pareto with late rate per main category, and the categories that score low *even when delivered on time* |
+| Chapter | What it answers | How you interact |
+|---|---|---|
+| **1 · The delivery promise** | Six KPIs with the gap to the whole marketplace, orders and late rate by month, a Brazil tile map of late rates, and the review "staircase" by days late | Drag across the timeline to pick months; click a state on the map (where orders went, or where they shipped from) |
+| **2 · Where it breaks** | Seller state × customer state late-rate matrix and the 12 lanes with the most late orders | Click a cell or lane to open that route in chapter 1 |
+| **3 · Sellers to call this week** | The Day-3 scorecard as a quadrant scatter (late rate vs shrunk review, bubble = GMV) and the watchlist table | Filter by flag, search a seller id, download the CSV |
+| **4 · Not every bad review is the carrier's fault** | Review score on on-time vs late orders for the 15 biggest categories | Hover for detail; the full 74-category table is underneath |
+
+The charts are hand-built in d3 (v7.9.0). d3 and the two typefaces (Fraunces and IBM Plex Sans, SIL OFL) are
+inlined from `dashboard/vendor/`, so the page is a single file with no external requests. It works on a phone
+(checked at 390 px: no sideways scrolling).
 
 **How it is built.** [`dashboard/marts.sql`](dashboard/marts.sql) builds an order-level base and four marts
 (CTEs, `ROW_NUMBER` for each order's main category, running `SUM … OVER` for the Pareto shares, `RANK`).
-The Overview slicers re-aggregate a 6,592-row **additive cube** (month × customer state × seller state ×
+Chapter 1 re-aggregates a 6,592-row **additive cube** (month × customer state × seller state ×
 days-late bucket) in the browser. The cube stores only sums and counts, and every rate is computed after
-summing, so any slicer combination gives the same answer as a direct SQL query. Notebook 05 checks this on
+summing, so any filter combination gives the same answer as a direct SQL query. Notebook 05 checks this on
 the SP → RJ slice to 12 significant digits.
 
 **Tie-outs before publishing.** `src/dashboard.py` will not write the page unless all 9 checks pass. They
@@ -222,13 +227,13 @@ What the dashboard makes visible (from notebook 05):
 | Seller watchlist | 78 sellers, 27.6% of scored sellers' GMV; 4 of the top 5 sellers by GMV |
 | Not a delivery problem | office furniture scores 3.77★ even on on-time orders (lowest of categories with ≥ 300 reviews) |
 
-![Dashboard: overview](images/05_dashboard_overview.png)
+![Dashboard: chapter 1, the delivery promise](images/05_dashboard_overview.png)
 
-![Dashboard: routes](images/05_dashboard_routes.png)
+![Dashboard: chapter 2, routes](images/05_dashboard_routes.png)
 
-![Dashboard: seller watchlist](images/05_dashboard_sellers.png)
+![Dashboard: chapter 3, seller watchlist](images/05_dashboard_sellers.png)
 
-![Dashboard: categories](images/05_dashboard_categories.png)
+![Dashboard: chapter 4, categories](images/05_dashboard_categories.png)
 
 ## Project structure
 
@@ -240,7 +245,7 @@ src/run_notebooks.py    executes every notebook with nbclient (outputs are real)
 sql/                    9 commented DuckDB queries used by notebooks 03 and 04
 dashboard/marts.sql     order-level base + additive cube, KPI, route and category marts
 src/dashboard.py        marts -> 9 tie-out checks -> dashboard/olist_ops_dashboard.html (+ data/output/dashboard/*.csv)
-src/screenshot_dashboard.py  images/05_dashboard_*.png (headless Chromium; fails on any JS error)
+src/screenshot_dashboard.py  images/05_dashboard_*.png (headless Chromium; fails on any JS error or external request)
 notebooks/01_data_quality.ipynb
 notebooks/02_eda.ipynb  growth, category mix, delivery by month/state, reviews vs lateness, sellers, retention
 notebooks/03_sql_deep_dive.ipynb  delivery legs, routes, seller scorecard, cohorts, repeat vs first experience
@@ -266,7 +271,7 @@ pip install -r requirements.txt
 | Tue | EDA and first findings | ✅ |
 | Wed | SQL deep-dive: delivery legs, routes, seller scorecard, cohorts (CTEs + window functions) | ✅ |
 | Thu | Statistics: effect of late delivery on review score, with proper tests and controls | ✅ |
-| Fri | Operations dashboard: slicer cube, routes, seller watchlist, categories, tie-out checks | ✅ |
+| Fri | Interactive operations report (d3): click-to-filter cube, routes, seller watchlist, categories, tie-out checks | ✅ |
 | Sat | R$ impact sizing, recommendations, case study | |
 | Sun | Final write-up, interview Q&A, fresh-clone check | |
 
