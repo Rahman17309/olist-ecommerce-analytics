@@ -302,3 +302,78 @@ minus infinity. I pooled levels with fewer than 100 orders (1,000 customers for 
 A: Matching is more transparent and doesn't assume a linear, additive model; regression handles many
 continuous controls at once. I use one as the main estimate and the other as a check. Here they agreed
 (−1.94 vs −1.92); if they had disagreed, that would have told me the model's functional form mattered.
+
+## Day 5 (Fri 4 Dec 2026) — operations dashboard
+
+### What I did
+- Wrote `dashboard/marts.sql`: one order-level base table (in-window orders with customer state, seller
+  state or "multi-seller", main category via `ROW_NUMBER`, lateness bucket, review and review timing),
+  then four small marts — an additive slicer cube, headline KPIs, routes with a running Pareto share
+  (`SUM … OVER (ORDER BY late DESC ROWS UNBOUNDED PRECEDING)`) and categories.
+- Built `src/dashboard.py`: a four-page, Power BI-style report in one self-contained HTML file (Overview
+  with month / customer-state / seller-state slicers, Routes, Sellers, Categories), with plotly.js charts
+  drawn in the browser from the marts.
+- Added 9 tie-out checks that must pass before the page is written: orders and GMV against the clean
+  tables, plus the numbers already published in notebooks 01–03 (6.79% late, 36.82% of 1-stars, 39.4% on
+  the top two routes, 78 watchlist sellers).
+- Wrote `src/screenshot_dashboard.py` (headless Chromium) for the README images; it fails on any
+  JavaScript error and also exercises the slicers (SP → RJ).
+- Notebook 05 re-checks one cube slice against a direct SQL query and pulls out what each page shows:
+  monthly late rate and monthly review correlate at −0.92, 4 of 408 routes make half of late orders, and
+  office furniture scores 3.77★ even when on time.
+- Checked the page with the exact plotly.js version the live site loads (2.35.2) and at phone width
+  (no horizontal scroll at 390 px).
+- One fix along the way: the first AOV card divided GMV by *all* orders, including 775 with no items, so it
+  would not have matched the R$137.68 in notebook 01. I added an `orders_with_items` count to the cube and a
+  tie-out for AOV.
+
+### Key concepts
+- **Additive measures.** Counts and sums can be added across any slice; rates, averages and medians
+  cannot. A dashboard that pre-computes "late rate per state per month" and then averages those rates
+  gives wrong answers when a slicer combines rows (Simpson's-paradox territory). Store numerator and
+  denominator, divide last.
+- **Grain of a cube.** The cube's grain (month × customer state × seller state × lateness bucket) decides
+  what the slicers can do. A median (delivery days) is not additive, so the dashboard shows the *mean*
+  from a stored sum, and says so on the card.
+- **Tie-outs / reconciliation of a report.** A dashboard is a second implementation of the same numbers;
+  checking it against the source tables and the published analysis catches join fan-out, filter
+  mismatches and definition drift before a stakeholder does.
+- **Pareto with window functions.** A running sum ordered by contribution, divided by the total, gives
+  the cumulative share; the count of rows below 50% / 80% is the concentration in one number.
+- **Main-category attribution.** An order can hold items from several categories; assigning it to the
+  most expensive item's category keeps one row per order, so category totals still add up to total GMV.
+- **Separate delivery from product problems.** Comparing review scores on on-time orders only isolates
+  issues that have nothing to do with the carrier.
+
+### Interview Q&A
+
+**Q: How do you make sure the numbers on your dashboard are right?**
+A: I treat the dashboard as a second implementation of the analysis and reconcile it. Before the HTML is
+written, the build script checks the marts against the clean tables (99,092 orders, GMV to the centavo)
+and against the numbers already published — the 6.79% late rate, 36.82% of 1-star reviews from late
+orders, the 78-seller watchlist. If any check fails, the page is not built. I also compare one slicer
+combination with a direct SQL query.
+
+**Q: Your slicers recompute everything in the browser. Why not pre-compute every rate?**
+A: Because rates don't add up. If I stored the late rate per state and month, any selection covering
+several rows would need a weighted average, and it's easy to get wrong. The cube stores only counts and
+sums — orders, deliveries, late orders, review-score sum, number of reviews — and every rate is calculated
+after summing. That makes every slicer combination exact. In Power BI the same idea is writing measures as
+`DIVIDE(SUM(late), SUM(deliveries))` instead of averaging a rate column.
+
+**Q: What would you put on the first screen for an operations head, and why?**
+A: The few numbers they own and can act on: late-delivery rate, review score, and the share of 1-star
+reviews coming from late orders (36.8%), with the monthly trend so peaks are obvious (March 2018 hit
+18.96% late). Then the slicers let them go straight to their problem lane, SP → RJ, where 14.28% of orders
+are late. The diagnosis — routes, sellers, categories — sits on the next pages.
+
+**Q: The Categories page shows office furniture scores low. Is that a delivery problem?**
+A: Not mainly. It scores 3.77★ even on orders that arrived on time, the lowest of categories with at least
+300 reviews, so the issue is the product or listing (assembly, damage, description). That goes to
+category management, not logistics. Splitting by on-time orders is a simple way to separate the two.
+
+**Q: How would you move this into Power BI?**
+A: The marts are already exported as CSVs at the right grain. I'd load the cube as the fact table with
+month, state and lateness dimensions, write the KPIs as DIVIDE measures over the summed columns, use the
+routes and seller tables for the drill-through pages, and keep the tie-out checks in the SQL layer so the
+report and the analysis can't drift apart.
