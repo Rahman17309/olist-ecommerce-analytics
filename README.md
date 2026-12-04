@@ -4,8 +4,10 @@ End-to-end analysis of **~100k real marketplace orders** from Olist, Brazil's la
 marketplace: sales growth, delivery performance, customer reviews and seller quality — built with Python,
 DuckDB SQL and reproducible, executed notebooks.
 
-> Status: **in progress — Day 4 of 7 (3 Dec 2026): data quality, exploratory analysis, SQL deep-dive and statistics done.**
-> Next: an operations dashboard.
+> Status: **in progress — Day 5 of 7 (4 Dec 2026): data quality, EDA, SQL deep-dive, statistics and the operations dashboard done.**
+> Next: R$ impact sizing, recommendations and the case study.
+>
+> **[Open the live dashboard ↗](https://rahman17309.github.io/work/olist-dashboard.html)**
 
 ## The business problem
 
@@ -181,6 +183,53 @@ detect a drop of about 0.60 pp (30%) at 80% power; detecting the observed 1.58% 
 about 15,400 customers per group. So: under-powered, not "no effect" — it stays out of Saturday's headline
 sizing and appears only as an upside scenario.
 
+## Operations dashboard (Day 5)
+
+**[Live dashboard ↗](https://rahman17309.github.io/work/olist-dashboard.html)** · source:
+[`dashboard/olist_ops_dashboard.html`](dashboard/olist_ops_dashboard.html) (one self-contained file) ·
+walk-through: [`notebooks/05_dashboard.ipynb`](notebooks/05_dashboard.ipynb)
+
+Four pages, laid out like a Power BI report, for the Head of Marketplace Operations:
+
+| Page | What it answers |
+|---|---|
+| **Overview** | Slicers for month range, customer state and seller state. Eight KPI cards, orders and late rate by month, late rate by customer state, review score and 1-star share by days late |
+| **Routes** | Seller state × customer state late-rate matrix, Pareto of late orders over 408 routes, top 15 lanes |
+| **Sellers** | The Day-3 scorecard as a scatter (late rate vs shrunk review, bubble = GMV) and a filterable watchlist table with CSV export |
+| **Categories** | GMV Pareto with late rate per main category, and the categories that score low *even when delivered on time* |
+
+**How it is built.** [`dashboard/marts.sql`](dashboard/marts.sql) builds an order-level base and four marts
+(CTEs, `ROW_NUMBER` for each order's main category, running `SUM … OVER` for the Pareto shares, `RANK`).
+The Overview slicers re-aggregate a 6,592-row **additive cube** (month × customer state × seller state ×
+days-late bucket) in the browser. The cube stores only sums and counts, and every rate is computed after
+summing, so any slicer combination gives the same answer as a direct SQL query. Notebook 05 checks this on
+the SP → RJ slice to 12 significant digits.
+
+**Tie-outs before publishing.** `src/dashboard.py` will not write the page unless all 9 checks pass. They
+cover orders (99,092) and GMV (R$13,541,712.78) against the clean tables, the 6.79% late rate (notebook 01),
+the 36.82% share of 1-star reviews from late orders (notebook 02), the 39.4% of late orders on the top two
+routes and the 78-seller watchlist (notebook 03), AOV, route coverage and category totals. The marts are
+also exported to `data/output/dashboard/*.csv` so the report can be rebuilt in Power BI.
+
+What the dashboard makes visible (from notebook 05):
+
+| Finding | Number |
+|---|---|
+| Monthly late rate vs monthly average review | correlation −0.92 over 20 months |
+| Worst month | Mar 2018: 18.96% late, 3.81★, 17.5% 1-star (Feb 2018: 14.1%; Nov 2017: 12.4%) |
+| Concentration | 4 of 408 routes make 50% of late orders; 21 make 80% |
+| SP → RJ slice | 8,296 orders, 14.28% late, 3.90★, and 58.2% of its 1-star reviews come from late orders |
+| Seller watchlist | 78 sellers, 27.6% of scored sellers' GMV; 4 of the top 5 sellers by GMV |
+| Not a delivery problem | office furniture scores 3.77★ even on on-time orders (lowest of categories with ≥ 300 reviews) |
+
+![Dashboard: overview](images/05_dashboard_overview.png)
+
+![Dashboard: routes](images/05_dashboard_routes.png)
+
+![Dashboard: seller watchlist](images/05_dashboard_sellers.png)
+
+![Dashboard: categories](images/05_dashboard_categories.png)
+
 ## Project structure
 
 ```
@@ -189,10 +238,14 @@ src/clean.py            32 DQ rules -> data/clean/*.parquet, dq_log.csv, validat
 src/build_notebooks.py  writes the notebooks from source cells
 src/run_notebooks.py    executes every notebook with nbclient (outputs are real)
 sql/                    9 commented DuckDB queries used by notebooks 03 and 04
+dashboard/marts.sql     order-level base + additive cube, KPI, route and category marts
+src/dashboard.py        marts -> 9 tie-out checks -> dashboard/olist_ops_dashboard.html (+ data/output/dashboard/*.csv)
+src/screenshot_dashboard.py  images/05_dashboard_*.png (headless Chromium; fails on any JS error)
 notebooks/01_data_quality.ipynb
 notebooks/02_eda.ipynb  growth, category mix, delivery by month/state, reviews vs lateness, sellers, retention
 notebooks/03_sql_deep_dive.ipynb  delivery legs, routes, seller scorecard, cohorts, repeat vs first experience
 notebooks/04_statistics.ipynb     effect of lateness on reviews: controls, seller FE, matching, dose-response, robustness, power
+notebooks/05_dashboard.ipynb      dashboard marts: tie-outs, cube-vs-SQL check, what each page shows
 docs/data_dictionary.md
 images/                 charts saved by the notebooks
 run_all.sh              one-command rebuild
@@ -213,7 +266,7 @@ pip install -r requirements.txt
 | Tue | EDA and first findings | ✅ |
 | Wed | SQL deep-dive: delivery legs, routes, seller scorecard, cohorts (CTEs + window functions) | ✅ |
 | Thu | Statistics: effect of late delivery on review score, with proper tests and controls | ✅ |
-| Fri | Dashboard | |
+| Fri | Operations dashboard: slicer cube, routes, seller watchlist, categories, tie-out checks | ✅ |
 | Sat | R$ impact sizing, recommendations, case study | |
 | Sun | Final write-up, interview Q&A, fresh-clone check | |
 
