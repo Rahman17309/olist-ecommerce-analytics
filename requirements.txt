@@ -8,3 +8,4 @@ nbclient>=0.10
 nbformat>=5.9
 ipykernel>=6.29
 statsmodels>=0.14
+playwright>=1.40   # optional: dashboard screenshots only

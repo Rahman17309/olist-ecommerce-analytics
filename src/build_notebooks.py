@@ -1276,6 +1276,113 @@ the SP → RJ lane, the seller watchlist and the review penalty from this notebo
 ]
 
 
+NB05 = [
+    ("md", """\
+# 05 · Operations dashboard: marts, tie-outs and what the page shows
+
+**Question for this notebook:** can the operations team trust the dashboard, and what does it show them?
+
+The dashboard is one self-contained HTML file, [`dashboard/olist_ops_dashboard.html`](../dashboard/olist_ops_dashboard.html),
+built by `src/dashboard.py` from five small marts:
+
+| Mart | Built in | Grain | Used for |
+|---|---|---|---|
+| `dash_cube` | `dashboard/marts.sql` | month × customer state × seller state × days-late bucket | Overview page; every slicer combination |
+| `dash_kpis` | `dashboard/marts.sql` | one row | headline KPIs the cube must reproduce |
+| `dash_routes` | `dashboard/marts.sql` | seller state → customer state | Routes page: matrix, Pareto, top lanes |
+| `dash_categories` | `dashboard/marts.sql` | main category | Categories page |
+| `dash_sellers` | `sql/04_seller_scorecard.sql` | seller (≥ 50 deliveries) | Sellers page: watchlist |
+
+**Design choice: an additive cube.** The browser re-aggregates the cube for every slicer change, so the
+cube holds only *sums and counts* (orders, GMV, deliveries, late, review-score sum, reviews, 1-star …). Rates
+and averages are computed after summing — never an average of averages."""),
+    ("code", SETUP.replace("con = duckdb.connect()", "import sys\nsys.path.insert(0, str(ROOT / 'src'))\nimport dashboard as dash\nimport numpy as np\ncon = duckdb.connect()")),
+    ("md", "## 1. Tie-out checks: the marts against the clean tables and the published numbers"),
+    ("code", '''\
+m, ties = dash.load()
+ties_df = pd.DataFrame(ties, columns=["check", "passes", "value"])
+assert ties_df.passes.all(), "a dashboard mart does not tie out"
+ties_df'''),
+    ("md", "## 2. The cube: size, and proof that slicing then summing is safe"),
+    ("code", '''\
+cube = m["dash_cube"]
+print(f"{len(cube):,} cube rows · {cube.purchase_month.nunique()} months · {cube.customer_state.nunique()} customer states · "
+      f"{cube.seller_state.nunique()} seller-state values (incl. multi-seller / no items) · {cube.lateness.nunique()} lateness buckets")
+# Re-aggregate one slice from the cube and compare with a direct query on the order-level base
+con.execute(dash.MARTS_SQL.read_text())
+sl = cube[(cube.seller_state == "SP") & (cube.customer_state == "RJ")]
+from_cube = pd.Series({"orders": sl.orders.sum(), "late_rate": sl.late.sum() / sl.deliveries.sum(),
+                       "avg_review": sl.review_sum.sum() / sl.reviews.sum(), "one_star_share": sl.one_star.sum() / sl.reviews.sum()})
+direct = con.sql("""
+SELECT COUNT(*) AS orders,
+       AVG(CASE WHEN is_late THEN 1.0 ELSE 0 END) FILTER (WHERE is_late IS NOT NULL) AS late_rate,
+       AVG(review_score) FILTER (WHERE is_late IS NOT NULL) AS avg_review,
+       AVG(CASE WHEN review_score = 1 THEN 1.0 ELSE 0 END) FILTER (WHERE is_late IS NOT NULL AND review_score IS NOT NULL) AS one_star_share
+FROM dash_order_base WHERE seller_state = 'SP' AND customer_state = 'RJ'""").df().iloc[0]
+check = pd.DataFrame({"from cube": from_cube, "direct SQL": direct})
+assert np.allclose(check["from cube"].astype(float), check["direct SQL"].astype(float), rtol=1e-12)
+check'''),
+    ("md", """\
+The SP → RJ slice the dashboard shows (14.28% late) is the same number notebook 03 found for that lane, and
+it equals a direct SQL query on the order-level table to 12 significant digits."""),
+    ("md", "## 3. What the Overview page shows: months with the worst lateness"),
+    ("code", '''\
+mo = (cube.groupby("purchase_month")[["orders", "deliveries", "late", "reviews", "review_sum", "one_star"]].sum()
+      .assign(late_rate=lambda d: d.late / d.deliveries, avg_review=lambda d: d.review_sum / d.reviews,
+              one_star_share=lambda d: d.one_star / d.reviews))
+mo.index = pd.to_datetime(mo.index).strftime("%Y-%m")
+print(f"correlation between monthly late rate and monthly average review: {mo.late_rate.corr(mo.avg_review):.2f}")
+mo.sort_values("late_rate", ascending=False).head(5)[["orders", "late_rate", "avg_review", "one_star_share"]].round(4)'''),
+    ("md", "## 4. Routes page: concentration of late orders"),
+    ("code", '''\
+rt = m["dash_routes"]
+n50 = int((rt.cum_share_of_late < 0.5).sum()) + 1
+n80 = int((rt.cum_share_of_late < 0.8).sum()) + 1
+print(f"{len(rt)} routes; {n50} routes make 50% of late orders, {n80} make 80%")
+rt.head(8)[["seller_state", "customer_state", "deliveries", "late", "late_rate", "share_of_late", "cum_share_of_late", "median_delivery_days"]].round(4)'''),
+    ("md", "## 5. Sellers page: the watchlist in numbers"),
+    ("code", '''\
+sc = m["dash_sellers"]
+wl = sc[sc.watchlist_reason.notna()]
+summary = (sc.assign(group=sc.watchlist_reason.fillna("not flagged"))
+             .groupby("group").agg(sellers=("seller_id", "size"), deliveries=("delivered", "sum"), gmv=("gmv", "sum"),
+                                   late=("late_orders", "sum"), one_star=("one_star", "sum")))
+summary["late_rate"] = summary.late / summary.deliveries
+summary["gmv_share"] = summary.gmv / summary.gmv.sum()
+print(f"watchlist: {len(wl)} sellers, {wl.gmv.sum() / sc.gmv.sum():.1%} of scored GMV; "
+      f"{int(sc.nsmallest(5, 'gmv_rank').watchlist_reason.notna().sum())} of the top 5 sellers by GMV are on it")
+summary.round(4)'''),
+    ("md", "## 6. Categories page: low reviews that are *not* about delivery"),
+    ("code", '''\
+cat = m["dash_categories"]
+n80 = int((cat.cum_gmv_share < 0.8).sum()) + 1
+print(f"{n80} of {len(cat)} main categories make 80% of GMV")
+cat[cat.reviews >= 300].nsmallest(5, "avg_review_on_time")[["category", "orders", "gmv", "late_rate", "avg_review", "avg_review_on_time"]].round(3)'''),
+    ("md", """\
+Office furniture scores lowest even on orders that arrived on time, so its problem is the product or the
+listing (assembly, damage, description), not the carrier — a different owner from the delivery issues.
+
+## 7. The dashboard
+
+Screenshots are rendered from the HTML by `src/screenshot_dashboard.py` (headless Chromium), which also
+fails if the page logs any JavaScript error.
+
+![Overview](../images/05_dashboard_overview.png)
+
+![Routes](../images/05_dashboard_routes.png)
+
+![Sellers](../images/05_dashboard_sellers.png)
+
+![Categories](../images/05_dashboard_categories.png)
+
+The marts are also written as CSVs to `data/output/dashboard/` so the same report can be rebuilt in
+Power BI or Tableau without re-running the SQL.
+
+**Next — Saturday:** R$ impact sizing of the three levers (carrier on SP → RJ and in peak months, seller
+handling-time rules, proactive "revised date" messages), the recommendations report and the case study."""),
+]
+
+
 def build(cells, path: Path) -> None:
     nb = nbf.v4.new_notebook()
     nb.cells = [nbf.v4.new_markdown_cell(s) if k == "md" else nbf.v4.new_code_cell(s)
@@ -1290,6 +1397,7 @@ NOTEBOOKS = {
     "02_eda.ipynb": NB02,
     "03_sql_deep_dive.ipynb": NB03,
     "04_statistics.ipynb": NB04,
+    "05_dashboard.ipynb": NB05,
 }
 
 if __name__ == "__main__":
