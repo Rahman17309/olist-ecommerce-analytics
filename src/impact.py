@@ -209,9 +209,9 @@ def run(con=None) -> dict:
     timing = review_timing_ceiling(base)
 
     OUT.mkdir(parents=True, exist_ok=True)
-    c0.to_csv(OUT / "lever_cells.csv", index=False)
-    point.to_csv(OUT / "lever_summary.csv")
-    ci.to_csv(OUT / "lever_summary_ci.csv")
+    c0.to_csv(OUT / "lever_cells.csv", index=False, float_format="%.6f")   # stable diffs
+    point.to_csv(OUT / "lever_summary.csv", float_format="%.6f")
+    ci.to_csv(OUT / "lever_summary_ci.csv", float_format="%.6f")
     return {"base": base, "cells": c0, "point": point, "boots": boots, "ci": ci, "stars": stars,
             "delta": delta, "delta_coverage": coverage, "late_reviewed": len(check),
             "repeat": rep, "repeat_value": repeat_value, "timing": timing}
