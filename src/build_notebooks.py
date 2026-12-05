@@ -1501,6 +1501,9 @@ table = pd.DataFrame({
     "GMV on time instead of late, R$": fmt("gmv_on_time_brl"),
     "freight paid on late orders, R$": fmt("late_freight_brl"),
 }, index=point.index)
+naive = point.iloc[:3].late_orders_avoided.sum()
+print(f"adding the three standalone levers would claim {naive:,.0f} late orders avoided; "
+      f"removing the overlap gives {point.loc[ALL, 'late_orders_avoided']:,.0f}")
 with pd.option_context("display.max_colwidth", 60):
     display(table)'''),
     ("code", '''\
