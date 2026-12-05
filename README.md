@@ -4,10 +4,12 @@ End-to-end analysis of **~100k real marketplace orders** from Olist, Brazil's la
 marketplace: sales growth, delivery performance, customer reviews and seller quality — built with Python,
 DuckDB SQL and reproducible, executed notebooks.
 
-> Status: **in progress — Day 5 of 7 (4 Dec 2026): data quality, EDA, SQL deep-dive, statistics and the operations dashboard done.**
-> Next: R$ impact sizing, recommendations and the case study.
+> Status: **in progress — Day 6 of 7 (5 Dec 2026): data quality, EDA, SQL deep-dive, statistics, the operations dashboard and the impact sizing done.**
+> Next: final write-up, interview Q&A and a fresh-clone check.
 >
-> **[Open the live dashboard ↗](https://rahman17309.github.io/work/olist-dashboard.html)**
+> **[Open the live dashboard ↗](https://rahman17309.github.io/work/olist-dashboard.html)** ·
+> **[Read the recommendations ↗](reports/recommendations.md)** ·
+> **[Case study ↗](https://rahman17309.github.io/work/olist-ecommerce-analytics.html)**
 
 ## The business problem
 
@@ -235,6 +237,56 @@ What the dashboard makes visible (from notebook 05):
 
 ![Dashboard: chapter 4, categories](images/05_dashboard_categories.png)
 
+## What fixing late delivery is worth (Day 6)
+
+From [`notebooks/06_impact.ipynb`](notebooks/06_impact.ipynb), sized on the last 12 complete months
+(Sep 2017 – Aug 2018) so totals are a real year. Report for the operations head:
+**[`reports/recommendations.md`](reports/recommendations.md)**.
+
+In that year 5,762 of 74,206 delivered orders (7.76%) were late, carrying R$855,457 of GMV and R$145,653 of
+freight. Each lever's target is a rate Olist **already achieves somewhere in its own data**, and the levers
+are combined per month × lane × handoff cell so no late order is counted twice
+([`sql/11_lever_scenarios.sql`](sql/11_lever_scenarios.sql)). Ranges are 95% intervals from 300 bootstrap
+draws over orders and model coefficients ([`src/impact.py`](src/impact.py)).
+
+| Lever | Late orders avoided / year | 1-star reviews avoided |
+|---|---:|---:|
+| A · sellers hand over by the shipping limit (same lane, same month) | 1,182 (1,124–1,278) | 522 (492–563) |
+| B · SP → RJ at the median SP interstate lane (17.59% → 8.30%) | 574 (480–646) | 294 (244–331) |
+| C · peak months (Nov, Feb, Mar) at off-peak reliability, a ceiling | 2,152 (2,070–2,291) | 1,056 (999–1,130) |
+| **A + B + C** | **3,392 (58.9% of late orders)** | **1,609 (1,530–1,690)** |
+
+Together: late rate 7.76% → 3.19%, 1-star share 10.38% → 8.19%, average rating 4.134 → 4.221, and
+R$503,692 of GMV delivered on time instead of late. Checks: without November as a peak month the three
+levers still remove 52.7% of late orders; closing only half the peak gap, 44.2%.
+
+![Late orders and 1-star reviews avoided by lever](images/06_levers.png)
+
+![Monthly late rate with the levers](images/06_monthly_scenario.png)
+
+What else the sizing showed:
+
+- **Half of all missed shipping limits come from 69 sellers** (of 1,110 who missed one), so lever A starts as
+  a call list, not a policy.
+- **A cheaper peak option:** adding 3 days to the checkout promise in peak months would have made 769 of
+  3,158 peak late orders (24.4%) on time. Its cost to conversion is unknown, so it needs a test.
+- **Revised-date message (lever D):** if customers reviewing while they wait rated like customers of the same
+  days-late band who already had the parcel, up to 675 1-star reviews a year would go. That is an observational
+  ceiling, so the report asks for an A/B test before counting any of it.
+- **Repeat revenue is not the business case.** The adjusted repeat-rate effect is −0.35 pp (95% CI −0.87 to
+  +0.16) and a returning customer spends R$135.89 in 180 days, so the three levers keep about R$1,579 of
+  repeat GMV a year (at most R$3,883).
+- **The carrier decision as a break-even:** on SP → RJ (6,179 orders a year, R$24.07 average freight) every
+  R$1 of premium per parcel costs about R$21 per 1-star review avoided. The public data has no margin or
+  carrier prices, so the report gives the break-even rather than an invented profit figure.
+
+![SP → RJ: cost per 1-star review avoided](images/06_lane_premium.png)
+
+**Ranked recommendations** (owners and evidence in the report): 1) A/B test the revised-date message,
+2) enforce the shipping limit starting with the 69 sellers, 3) plan peak months (longer promise first, then
+carrier capacity), 4) re-tender SP → RJ against the 8.30% benchmark, 5) don't fund delivery fixes from a
+retention budget, 6) treat product problems such as office furniture (3.77★ on time) separately.
+
 ## Project structure
 
 ```
@@ -242,15 +294,18 @@ src/download_data.py    pinned, hash-verified download of the raw CSVs
 src/clean.py            32 DQ rules -> data/clean/*.parquet, dq_log.csv, validation_report.csv, quarantine
 src/build_notebooks.py  writes the notebooks from source cells
 src/run_notebooks.py    executes every notebook with nbclient (outputs are real)
-sql/                    9 commented DuckDB queries used by notebooks 03 and 04
+sql/                    12 commented DuckDB queries used by notebooks 03, 04 and 06
 dashboard/marts.sql     order-level base + additive cube, KPI, route and category marts
 src/dashboard.py        marts -> 9 tie-out checks -> dashboard/olist_ops_dashboard.html (+ data/output/dashboard/*.csv)
 src/screenshot_dashboard.py  images/05_dashboard_*.png (headless Chromium; fails on any JS error or external request)
+src/impact.py           lever sizing: scenarios (sql/10-12), refit Day-4 models, 300 bootstrap draws -> data/output/impact/*.csv
 notebooks/01_data_quality.ipynb
 notebooks/02_eda.ipynb  growth, category mix, delivery by month/state, reviews vs lateness, sellers, retention
 notebooks/03_sql_deep_dive.ipynb  delivery legs, routes, seller scorecard, cohorts, repeat vs first experience
 notebooks/04_statistics.ipynb     effect of lateness on reviews: controls, seller FE, matching, dose-response, robustness, power
 notebooks/05_dashboard.ipynb      dashboard marts: tie-outs, cube-vs-SQL check, what each page shows
+notebooks/06_impact.ipynb         lever sizing in late orders, 1-star reviews and R$; sensitivity; break-even
+reports/recommendations.md        ranked recommendations for the operations head
 docs/data_dictionary.md
 images/                 charts saved by the notebooks
 run_all.sh              one-command rebuild
@@ -272,7 +327,7 @@ pip install -r requirements.txt
 | Wed | SQL deep-dive: delivery legs, routes, seller scorecard, cohorts (CTEs + window functions) | ✅ |
 | Thu | Statistics: effect of late delivery on review score, with proper tests and controls | ✅ |
 | Fri | Interactive operations report (d3): click-to-filter cube, routes, seller watchlist, categories, tie-out checks | ✅ |
-| Sat | R$ impact sizing, recommendations, case study | |
+| Sat | R$ impact sizing, recommendations, case study | ✅ |
 | Sun | Final write-up, interview Q&A, fresh-clone check | |
 
 Notes on learning and interview preparation: [LEARNING.md](LEARNING.md).
