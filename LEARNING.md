@@ -388,3 +388,91 @@ A: The marts are already exported as CSVs at the right grain. I'd load the cube 
 month, state and lateness dimensions, write the KPIs as DIVIDE measures over the summed columns, use the
 routes and seller tables for the drill-through pages, and keep the tie-out checks in the SQL layer so the
 report and the analysis can't drift apart.
+
+## Day 6 (Sat 5 Dec 2026) — what fixing late delivery is worth
+
+### What I did
+- Sized on the last 12 complete months (Sep 2017 – Aug 2018) instead of annualising 20 months, so every
+  total is a real year: 74,206 delivered orders, 5,762 late (7.76%).
+- Wrote `sql/10_impact_base.sql` (order-level base with lane, handoff flag, review and first-order flag via
+  `ROW_NUMBER`) and `sql/11_lever_scenarios.sql`, which gives every month × lane × handoff cell a target late
+  rate for each lever. Targets come from the marketplace's own data: on-time handoffs on the same lane and
+  month (A), the median of 8 comparable São Paulo interstate lanes for SP → RJ (B), each lane's off-peak rate
+  in peak months (C). Peak months are found with a window: late rate above `2 * MEDIAN(rate) OVER ()`.
+- Combined the levers per cell by multiplying their relative cuts, so an order fixed by two levers is
+  counted once (3,392 late orders avoided), and showed a conservative variant (largest single cut, 3,216).
+- Turned late orders into 1-star reviews by refitting the Day-4 logit and taking, for each late order,
+  P(1-star | late) − P(1-star | same order on time). Total: 1,609 1-star reviews a year; rating 4.134 → 4.221.
+- Uncertainty: 300 bootstrap draws. Each draw gives every order a Poisson(1) weight (so the same SQL runs on
+  every draw) and redraws the model coefficients. I fixed the peak months from the observed data first: when
+  the bootstrap was allowed to re-pick them, November 2017 (12.40% vs an 11.89% line) dropped in and out and
+  made the interval bimodal. Its effect is now a separate sensitivity check (52.7% instead of 58.9%).
+- Repeat revenue: the Day-4 adjusted effect (−0.35 pp, not significant) × R$135.89 of follow-on GMV per
+  returning customer gives about R$1,579 a year. Small enough to say plainly that retention is not the case.
+- The data has no margin or carrier prices, so the SP → RJ decision is framed as a break-even: R$1 per
+  parcel ≈ R$21 per 1-star review avoided.
+- Wrote `reports/recommendations.md` with six ranked actions, owners, effort and evidence.
+- Fixed one reproducibility issue: DuckDB sums in parallel, so float totals differed in the last digits between
+  runs. The CSV outputs are now written at 6 decimals and a rerun gives identical files.
+
+### Key concepts
+- **Counterfactual target rates.** An impact estimate is "actual minus what would have happened". The
+  defensible "what would have happened" is a rate the business already achieves in a comparable slice
+  (same lane, same month, off-peak), not an industry benchmark.
+- **Overlap between levers.** Adding standalone effects double-counts orders that two levers would both fix.
+  Multiplying relative reductions within each cell (rate × Π target/rate) assumes independent, proportional
+  effects; the largest-single-cut variant is the conservative bound.
+- **Poisson bootstrap.** Weighting each row by a Poisson(1) draw approximates resampling with replacement and
+  lets a SQL pipeline be bootstrapped by changing `COUNT(*)` to `SUM(w)`.
+- **Combining sampling and model uncertainty.** Each draw also samples the regression coefficients from their
+  estimated (seller-clustered) covariance, so the interval reflects both.
+- **Fixed definitions inside a bootstrap.** A threshold-based definition (peak month) should be fixed before
+  resampling; otherwise the interval mixes noise in the rates with flips in the definition. Report the
+  definition's effect as a sensitivity.
+- **Attributable outcomes.** For each treated unit, predicted outcome with treatment minus predicted
+  outcome without it; summing gives the number of events the treatment caused.
+- **Break-even instead of invented ROI.** When the value side is unknown, express the cost per unit of
+  outcome (R$ per 1-star avoided) and let the business plug in its own value.
+- **Ceilings vs estimates.** The revised-date lever compares customers whose parcel beat the survey with
+  those still waiting; it is selected (the least late), so it is a ceiling to test, not an effect to bank.
+
+### Interview Q&A
+
+**Q: You had no margin data. How did you put a value on fixing deliveries?**
+A: I sized in the units the data supports, in order of certainty: late orders avoided (counted), 1-star
+reviews avoided (from the Day-4 model), and GMV and freight touched by those orders. For the one channel that
+is real money, repeat purchases, I multiplied the adjusted repeat effect by what a returning customer spends,
+and it came to about R$1,579 a year. For the carrier I gave a break-even: each R$1 per parcel on SP → RJ
+costs about R$21 per 1-star review avoided. Finance can plug in its own cost per complaint or refund. I would
+rather do that than make up a margin.
+
+**Q: Where did the targets come from? Isn't "bring SP → RJ to 8.3%" arbitrary?**
+A: Every target is a rate the marketplace already hits: the median of eight São Paulo interstate lanes with
+at least 1,000 orders, on-time handoffs on the same lane in the same month, each lane's own off-peak rate.
+That makes the target achievable by definition and easy to explain. I still tested the most aggressive one:
+if peak months only close half their gap, the combined effect falls from 58.9% to 44.2% of late orders.
+
+**Q: How did you avoid double counting across levers?**
+A: The levers overlap. A late SP → RJ order in March from a seller who missed the shipping limit could be
+fixed by any of them. So I applied them inside each month × lane × handoff cell and multiplied the relative
+cuts, which assumes independent proportional effects: 3,392 avoided against 3,908 if you simply add the
+three standalone numbers. The conservative version keeps only the biggest cut per cell: 3,216.
+
+**Q: How did you get confidence intervals on a SQL scenario?**
+A: With a Poisson bootstrap. I add a weight column w ~ Poisson(1) to the order table and the SQL uses SUM(w)
+instead of COUNT(*), so the same query runs 300 times. Each draw also samples the logit and fixed-effects
+coefficients from their clustered covariance. One lesson: I first let the bootstrap re-decide which months
+were peaks, and November flipped in and out, which gave a two-humped interval. A definition should be fixed
+before resampling, and its effect reported as a sensitivity.
+
+**Q: Your repeat-purchase effect wasn't significant. Why include it at all?**
+A: Because "not significant" was under-powered, not zero, and the business will ask about lifetime value.
+Using the point estimate and even the upper end of its interval, it is at most a few thousand reais a year.
+So I can say with numbers that retention is not the reason to fix deliveries, and the case rests on ratings.
+
+**Q: Which recommendation would you start with and why?**
+A: The revised-date message as an A/B test. It costs a template e-mail, it reads out in weeks, and 74.5% of
+late orders are reviewed before the parcel arrives, so it targets exactly where the damage happens. Its
+ceiling is 675 1-star reviews a year, but that is observational, which is why it gets tested before it is
+counted. In parallel I'd start the seller conversation: 69 sellers account for half the missed shipping
+limits.
