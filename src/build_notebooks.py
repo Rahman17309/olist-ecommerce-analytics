@@ -1575,6 +1575,23 @@ sens = pd.DataFrame({
 sens["A + B + C, % of late orders"] = (sens.iloc[:, 1] / base.late.sum() * 100).round(1)
 sens'''),
     ("md", """\
+**A cheaper version of lever C: promise honestly in peak months.** Instead of buying capacity, Olist could
+add days to the date it promises at checkout during peak months. Day 4 showed the promise itself matters
+(arriving early earns a small bonus over arriving just in time). How many peak-month late orders were only
+a few days late, and how many 1-star reviews were attached to them? The cost is unknown here: a longer
+promise may lower conversion, which needs a test."""),
+    ("code", '''\
+peak_months = months.index[months.peak]
+pk = base[base.ym.isin(peak_months) & (base.late == 1)].merge(r["delta"], on="order_id", how="left")
+pk["delta"] = pk["delta"].fillna(0)
+honest = pd.DataFrame([{"days added to the peak promise": k,
+                        "late orders that would be on time": int((pk.days_late <= k).sum()),
+                        "% of peak late orders": (pk.days_late <= k).mean() * 100,
+                        "1-star reviews attributable to lateness on them": pk.loc[pk.days_late <= k, "delta"].sum()}
+                       for k in (2, 3, 5, 7)]).round(1)
+print(f"peak-month late orders: {len(pk):,} ({', '.join(peak_months)})")
+honest'''),
+    ("md", """\
 ## 6. Lever D: a "revised date" message before the review survey
 
 Day 4 found that 74.5% of late orders are reviewed **before the parcel arrives**. A message that gives the
