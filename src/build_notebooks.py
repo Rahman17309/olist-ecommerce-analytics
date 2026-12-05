@@ -1383,6 +1383,305 @@ handling-time rules, proactive "revised date" messages), the recommendations rep
 ]
 
 
+NB06 = [
+    ("md", """\
+# 06 · What is fixing late delivery worth? Lever sizing in orders, reviews and R$
+
+**Question for this notebook:** of the three levers found this week (sellers missing the shipping limit, the
+SP → RJ carrier lane, peak-month capacity) plus a proactive "revised date" message, how much would each one
+change, and is that worth money?
+
+**Period.** The last 12 complete months, September 2017 – August 2018, so every total is a real year rather
+than an annualised guess.
+
+**Units of value, from most to least certain**
+
+| Unit | How | Certainty |
+|---|---|---|
+| Late orders avoided | SQL scenario per month × lane × handoff cell ([`sql/11_lever_scenarios.sql`](../sql/11_lever_scenarios.sql)) | counted from data; the target rates are assumptions, stated below |
+| 1-star reviews avoided, average rating | × the per-order effect of lateness from Day 4 (logit and seller-fixed-effects model, refit here) | modelled, with intervals |
+| R$ GMV delivered on time instead of late; R$ freight paid for late deliveries | × the GMV and freight of the late orders in each cell | arithmetic |
+| R$ repeat GMV | × the Day-4 repeat-purchase effect × what a returning customer spends | **upside only**: that effect is not significant |
+
+**What the data cannot give.** Olist's commission, carrier contracts and support costs are not in the public
+dataset, so there is no margin figure here. Rather than invent one, the notebook sizes the levers in the
+units above and turns the carrier decision into a *break-even* question: how much extra per parcel each
+avoided 1-star review would cost.
+
+The calculation lives in [`src/impact.py`](../src/impact.py) and the SQL files; this notebook runs it and
+reads the results. Uncertainty: 300 bootstrap draws that re-weight the orders (Poisson weights, so the same
+SQL runs every draw) and redraw the model coefficients."""),
+    ("code", SETUP.replace("con = duckdb.connect()", "import sys\nsys.path.insert(0, str(ROOT / 'src'))\nimport impact\nimport numpy as np\nfrom IPython.display import Markdown, display\ncon = duckdb.connect()") + '''
+SQL = ROOT / "sql"
+def show_sql(name):
+    display(Markdown(f"`sql/{name}`\\n```sql\\n{(SQL / name).read_text().strip()}\\n```"))
+
+r = impact.run(con)            # ~30 s: models, scenarios, 300 bootstrap draws
+base, cells, point, ci = r["base"], r["cells"], r["point"], r["ci"]
+ALL, CONS = impact.LEVERS["t_all"], impact.LEVERS["t_all_conservative"]
+print(f"late reviewed orders in the window with a modelled 1-star effect: {r['delta_coverage']:.1%} of {r['late_reviewed']:,}")'''),
+    ("md", "## 1. The year being sized"),
+    ("code", 'show_sql("10_impact_base.sql")'),
+    ("code", '''\
+rev = base[base.reviewed]
+late = base[base.late == 1]
+baseline = {
+    "delivered orders": len(base),
+    "late orders": int(base.late.sum()),
+    "late rate": f"{base.late.mean():.2%}",
+    "GMV, R$": round(base.gmv.sum(), 2),
+    "GMV of late orders, R$": round(late.gmv.sum(), 2),
+    "freight paid on late orders, R$": round(late.freight.sum(), 2),
+    "reviews": len(rev),
+    "1-star reviews": int(rev.one_star.sum()),
+    "1-star share": f"{rev.one_star.mean():.2%}",
+    "average rating": round(rev.review_score.mean(), 3),
+    "late orders that were the customer's first": f"{late.is_first_order.mean():.1%}",
+}
+pd.Series(baseline, name="Sep 2017 – Aug 2018").to_frame()'''),
+    ("md", """\
+## 2. The levers and their targets
+
+Every target is a rate this marketplace **already achieves** somewhere in its own data, not an industry
+benchmark:
+
+* **A · Seller handoff.** Orders handed to the carrier after the shipping limit get the late rate of orders
+  on the same lane in the same month that were handed over on time.
+* **B · SP → RJ carrier.** The lane's late rate is scaled down to the median of the other São Paulo
+  interstate lanes with at least 1,000 orders a year, keeping its monthly shape.
+* **C · Peak capacity.** In peak months (late rate above twice the median month) each lane gets its own
+  off-peak late rate. This is a ceiling: it assumes peak volume can be carried as reliably as a normal month.
+* **A + B + C.** The cuts are multiplied in each cell, so an order fixed by one lever is not counted again.
+  A conservative variant keeps only the single largest cut per cell."""),
+    ("code", 'show_sql("11_lever_scenarios.sql")'),
+    ("code", '''\
+c0 = cells.iloc[0]
+months = cells.groupby("ym").agg(orders=("n", "sum"), late=("late", "sum"), peak=("is_peak", "first"))
+months["late_rate_pct"] = (months.late / months.orders * 100).round(2)
+print(f"peak threshold: 2 × median month = {2 * months.late_rate_pct.median():.2f}% · peak months: "
+      f"{', '.join(months.index[months.peak])}")
+print(f"SP → RJ: {c0.sprj_rate:.2%} late over the year; benchmark = median of {int(c0.bench_lanes)} SP interstate "
+      f"lanes = {c0.bench_rate:.2%}")
+months.T'''),
+    ("md", "Who misses the shipping limit? If it is a few sellers, lever A is a conversation with them, not a policy change."),
+    ("code", '''\
+con.register("impact_base", base)
+handoff = con.sql("""
+WITH s AS (
+    SELECT seller_id, COUNT(*) AS orders,
+           COUNT(*) FILTER (WHERE missed_ship_limit) AS missed,
+           COUNT(*) FILTER (WHERE missed_ship_limit AND late = 1) AS missed_and_late
+    FROM impact_base GROUP BY seller_id
+),
+ranked AS (
+    SELECT *,
+           ROW_NUMBER() OVER (ORDER BY missed DESC, seller_id)                         AS rnk,
+           SUM(missed) OVER (ORDER BY missed DESC, seller_id ROWS UNBOUNDED PRECEDING)
+             / SUM(missed) OVER ()                                                     AS cum_share
+    FROM s WHERE missed > 0
+)
+SELECT COUNT(*)                                          AS sellers_with_a_miss,
+       (SELECT COUNT(*) FROM s)                          AS sellers_active,
+       SUM(missed)                                       AS missed_orders,
+       MIN(rnk) FILTER (WHERE cum_share >= 0.5)          AS sellers_for_50pct,
+       MIN(rnk) FILTER (WHERE cum_share >= 0.8)          AS sellers_for_80pct,
+       ROUND(100.0 * SUM(missed) FILTER (WHERE rnk <= 20) / SUM(missed), 1) AS top20_share_pct
+FROM ranked
+""").df()
+handoff.T'''),
+    ("md", "## 3. What each lever is worth (12 months, 95% bootstrap intervals)"),
+    ("code", '''\
+def fmt(col, f="{:,.0f}"):
+    return [f"{f.format(point.loc[l, col])} ({f.format(ci.loc[(l, .025), col])}–{f.format(ci.loc[(l, .975), col])})"
+            for l in point.index]
+table = pd.DataFrame({
+    "late orders avoided": fmt("late_orders_avoided"),
+    "% of late orders": fmt("pct_of_late_orders", "{:.1f}"),
+    "1-star reviews avoided": fmt("one_star_avoided"),
+    "GMV on time instead of late, R$": fmt("gmv_on_time_brl"),
+    "freight paid on late orders, R$": fmt("late_freight_brl"),
+}, index=point.index)
+with pd.option_context("display.max_colwidth", 60):
+    display(table)'''),
+    ("code", '''\
+order = [impact.LEVERS[k] for k in ["t_seller", "t_lane", "t_peak", "t_all"]]
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.6), sharey=True)
+for ax, col, title in [(axes[0], "late_orders_avoided", "Late orders avoided a year"),
+                       (axes[1], "one_star_avoided", "1-star reviews avoided a year")]:
+    v = point.loc[order, col].values
+    lo = np.array([ci.loc[(l, .025), col] for l in order]); hi = np.array([ci.loc[(l, .975), col] for l in order])
+    y = np.arange(len(order))[::-1]
+    ax.barh(y, v, color=[ACCENT, ACCENT, ACCENT, INK], height=.6)
+    ax.errorbar(v, y, xerr=[v - lo, hi - v], fmt="none", ecolor=MUTED, capsize=3)
+    for yi, vi, h in zip(y, v, hi):
+        ax.text(h + hi.max() * .02, yi, f"{vi:,.0f}", va="center", fontsize=9, color=INK)
+    ax.set_xlim(0, hi.max() * 1.18); ax.set_title(title, loc="left", fontsize=10, color=INK)
+    ax.grid(axis="y", visible=False)
+axes[0].set_yticks(np.arange(len(order))[::-1], order)
+fig.suptitle(f"Peak capacity is the biggest lever; together the three remove "
+             f"{point.loc[ALL, 'pct_of_late_orders']:.0f}% of late orders",
+             x=.01, ha="left", fontweight="bold", color=INK)
+fig.tight_layout(); fig.savefig(IMG / "06_levers.png", bbox_inches="tight"); plt.show()'''),
+    ("md", "## 4. The marketplace before and after"),
+    ("code", '''\
+def after(lever):
+    p = point.loc[lever]
+    return {"late orders": base.late.sum() - p.late_orders_avoided,
+            "late rate %": (base.late.sum() - p.late_orders_avoided) / len(base) * 100,
+            "1-star share %": (rev.one_star.sum() - p.one_star_avoided) / len(rev) * 100,
+            "average rating": (rev.review_score.sum() + p.rating_points) / len(rev)}
+ba = pd.DataFrame({"actual": {"late orders": base.late.sum(), "late rate %": base.late.mean() * 100,
+                              "1-star share %": rev.one_star.mean() * 100,
+                              "average rating": rev.review_score.mean()},
+                   "after A + B + C": after(ALL), "after A + B + C (conservative)": after(CONS)})
+ba.round(3)'''),
+    ("code", '''\
+m = cells.assign(after=cells.n * cells.t_all).groupby("ym")[["n", "late", "after"]].sum()
+fig, ax = plt.subplots(figsize=(10, 3.4))
+x = np.arange(len(m))
+ax.plot(x, m.late / m.n * 100, color=BAD, marker="o", label="actual")
+ax.plot(x, m.after / m.n * 100, color=ACCENT, marker="o", label="with levers A + B + C")
+ax.fill_between(x, m.after / m.n * 100, m.late / m.n * 100, color=BAD, alpha=.08)
+ax.text(x[-1] + .15, (m.late / m.n * 100).iloc[-1], "actual", color=BAD, va="center", fontsize=9)
+ax.text(x[-1] + .15, (m.after / m.n * 100).iloc[-1], "with A + B + C", color=ACCENT, va="center", fontsize=9)
+ax.set_xticks(x, [pd.Timestamp(i + "-01").strftime("%b %y") for i in m.index])
+ax.set_xlim(-.4, len(m) + 1.3)
+ax.set_ylim(0, None)
+ax.yaxis.set_major_locator(mtick.MultipleLocator(5))
+ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0)); ax.set_ylabel("late rate")
+ax.set_title(f"The levers flatten the peaks: no month would run above {np.ceil((m.after / m.n).max() * 100):.0f}% late",
+             loc="left", color=INK, fontweight="bold")
+fig.tight_layout(); fig.savefig(IMG / "06_monthly_scenario.png"); plt.show()
+print(f"highest monthly late rate after levers: {(m.after / m.n).max():.2%} ({(m.after / m.n).idxmax()})")'''),
+    ("md", """\
+## 5. Sensitivity: which assumptions move the answer
+
+* **Peak definition.** November 2017 sits close to the 2× line. Drop it from the peak months.
+* **Peak ambition.** Closing only half of the gap to off-peak reliability in peak months.
+* **Overlap rule.** Multiplied cuts vs the largest single cut per cell (already in the table above)."""),
+    ("code", '''\
+def avoided(c, t):
+    return float((c.late - c.n * c[t]).clip(lower=0).sum())
+no_nov = cells.assign(t_peak=np.where(cells.ym == "2017-11", cells.late / cells.n, cells.t_peak))
+half = cells.assign(t_peak=cells.late / cells.n - .5 * (cells.late / cells.n - cells.t_peak))
+for c_ in (no_nov, half):
+    rr = c_.late / c_.n
+    c_["t_all"] = np.where(rr > 0, rr * (c_.t_seller / rr.where(rr > 0, 1)) * (c_.t_lane / rr.where(rr > 0, 1))
+                           * (c_.t_peak / rr.where(rr > 0, 1)), 0)
+sens = pd.DataFrame({
+    "C · peak lever, late orders avoided": [avoided(cells, "t_peak"), avoided(no_nov, "t_peak"), avoided(half, "t_peak")],
+    "A + B + C, late orders avoided": [avoided(cells, "t_all"), avoided(no_nov, "t_all"), avoided(half, "t_all")],
+}, index=["main", "Nov 2017 not a peak month", "peak gap only half closed"]).round(0)
+sens["A + B + C, % of late orders"] = (sens.iloc[:, 1] / base.late.sum() * 100).round(1)
+sens'''),
+    ("md", """\
+## 6. Lever D: a "revised date" message before the review survey
+
+Day 4 found that 74.5% of late orders are reviewed **before the parcel arrives**. A message that gives the
+new date before the survey cannot make the parcel faster; what it can do is change how a waiting customer
+feels. Its ceiling: if every customer reviewing while waiting rated like a customer of the *same days-late
+band* who already had the parcel. Only bands with at least 100 after-delivery reviews have a comparison;
+beyond a week late the parcel almost never beats the survey, so those bands are counted as zero."""),
+    ("code", '''\
+timing = r["timing"]
+display(timing.round(3))
+ceiling = timing.ceiling_one_star_avoided.sum()
+remaining = 1 - point.loc[ALL, "late_orders_avoided"] / base.late.sum()
+d = pd.DataFrame({"share of ceiling": [f"{s:.0%}" for s in impact.REVIEW_SHARES],
+                  "1-star avoided, alone": [ceiling * s for s in impact.REVIEW_SHARES],
+                  "1-star avoided, after A + B + C": [ceiling * s * remaining for s in impact.REVIEW_SHARES]}).round(0)
+print(f"ceiling: {ceiling:,.0f} 1-star reviews a year; after A + B + C, {remaining:.1%} of late orders remain "
+      "(assumed to keep the same days-late mix)")
+d'''),
+    ("md", """\
+The ceiling is observational (the customers whose parcel beat the survey were the least late), so the
+realistic effect is a fraction of it and **has to be measured with an A/B test** before it is counted. It
+is still worth testing first: it is a template e-mail, it needs no carrier or seller change, and the test
+can read out within weeks.
+
+## 7. Turning it into R$
+
+**(a) GMV and freight.** From the table in section 3: the GMV that would arrive on time instead of late, and
+the freight customers paid for a delivery that missed its promise. Neither is new revenue; they show how much
+of the business the late experience touches.
+
+**(b) Repeat purchases.** The only direct revenue channel in the data. Day 4's adjusted effect of a late
+first order on 180-day repeat purchase, times what a returning customer spends in those 180 days."""),
+    ("code", 'show_sql("12_repeat_value.sql")\nr["repeat_value"].round(2)'),
+    ("code", '''\
+rep, rv = r["repeat"], r["repeat_value"].loc["repeaters", "later_gmv_per_customer"]
+first_avoided = point.loc[ALL, "late_first_orders_avoided"]
+rep_gmv = {"point": first_avoided * -rep["ame"] * rv,
+           "upper (95% CI)": first_avoided * -rep["ame_lo"] * rv,
+           "lower (95% CI)": max(0.0, first_avoided * -rep["ame_hi"] * rv)}
+print(f"adjusted repeat-rate effect of a late first order: {rep['ame'] * 100:+.2f} pp "
+      f"(95% CI {rep['ame_lo'] * 100:+.2f} to {rep['ame_hi'] * 100:+.2f}), p = {rep['p']:.2f}")
+print(f"late first orders avoided by A + B + C: {first_avoided:,.0f} · follow-on GMV per returning customer: R${rv:,.2f}")
+for k, v in rep_gmv.items():
+    print(f"  repeat GMV kept a year, {k}: R${v:,.0f}")'''),
+    ("md", """\
+Even taking the upper end of the interval and counting every real of GMV as profit, repeat purchases are
+worth a few thousand reais a year. **Repeat revenue is not the business case for faster delivery** on this
+marketplace; with a ~2% return rate there is almost no second order to protect. The case rests on the
+review score itself (it is what the next buyer sees on the listing) and on the operational cost of late
+orders that this dataset does not contain.
+
+**(c) The carrier decision as a break-even.** What would it cost to buy lever B from a faster carrier on
+SP → RJ? With no carrier price list in the data, the notebook shows the cost per avoided late order and per
+avoided 1-star review for a range of per-parcel premiums, next to the lane's own average freight."""),
+    ("code", '''\
+lane = base[base.lane == "SP->RJ"]
+LB = impact.LEVERS["t_lane"]
+L_b, S_b = point.loc[LB, "late_orders_avoided"], point.loc[LB, "one_star_avoided"]
+rep_b = point.loc[LB, "late_first_orders_avoided"] * -rep["ame"] * rv
+prem = pd.DataFrame({"premium per parcel, R$": [0.5, 1, 2, 3, 5]})
+prem["% of lane avg freight"] = (prem.iloc[:, 0] / lane.freight.mean() * 100).round(1)
+prem["cost a year, R$"] = prem.iloc[:, 0] * len(lane)
+prem["R$ per late order avoided"] = (prem["cost a year, R$"] / L_b).round(2)
+prem["R$ per 1-star avoided"] = (prem["cost a year, R$"] / S_b).round(2)
+print(f"SP → RJ: {len(lane):,} orders a year, average freight R${lane.freight.mean():.2f}; lever B avoids "
+      f"{L_b:,.0f} late orders and {S_b:,.0f} 1-star reviews")
+print(f"premium that repeat GMV alone would pay for (point estimate, GMV not margin): R${rep_b / len(lane):.3f} per parcel")
+prem'''),
+    ("code", '''\
+pp = np.linspace(0.1, 5, 50)
+plt.rcParams["text.parse_math"] = False      # "R$" is currency here, not maths
+fig, ax = plt.subplots(figsize=(10, 3.4))
+ax.plot(pp, pp * len(lane) / S_b, color=INK)
+for p_ in [1, 2, 5]:
+    v = p_ * len(lane) / S_b
+    ax.plot(p_, v, "o", color=BAD)
+    ax.annotate(f"R${p_} a parcel ({p_ / lane.freight.mean():.0%} of freight)\\n= R${v:,.0f} per 1-star avoided",
+                (p_, v), xytext=(8, -4), textcoords="offset points", fontsize=8, color=INK, va="top")
+ax.set_xlabel("extra paid per SP → RJ parcel for a faster carrier (R$)")
+ax.set_ylabel("R$ per 1-star review avoided")
+ax.set_title(f"Every R$1 of carrier premium on SP → RJ costs about R${len(lane) / S_b:,.0f} per 1-star review avoided",
+             loc="left", color=INK, fontweight="bold")
+fig.tight_layout(); fig.savefig(IMG / "06_lane_premium.png"); plt.show()'''),
+    ("md", "## 8. Findings"),
+    ("code", '''\
+pa = point.loc[ALL]
+findings = pd.DataFrame([
+    ("Year sized", f"Sep 2017 – Aug 2018: {len(base):,} delivered orders, {int(base.late.sum()):,} late ({base.late.mean():.2%})"),
+    ("A · sellers hand over on time", f"{point.iloc[0].late_orders_avoided:,.0f} late orders and {point.iloc[0].one_star_avoided:,.0f} 1-star reviews a year; "
+     f"{int(handoff.sellers_for_50pct[0])} sellers make half of all missed handoffs"),
+    ("B · SP → RJ at the median SP interstate lane", f"{L_b:,.0f} late orders, {S_b:,.0f} 1-star reviews; R$1 a parcel = R${len(lane) / S_b:,.0f} per 1-star avoided"),
+    ("C · peak months at off-peak reliability (ceiling)", f"{point.iloc[2].late_orders_avoided:,.0f} late orders, {point.iloc[2].one_star_avoided:,.0f} 1-star reviews"),
+    ("A + B + C", f"{pa.late_orders_avoided:,.0f} late orders ({pa.pct_of_late_orders:.1f}%), {pa.one_star_avoided:,.0f} 1-star reviews; "
+     f"late rate {ba.loc['late rate %', 'actual']:.2f}% → {ba.loc['late rate %', 'after A + B + C']:.2f}%, rating "
+     f"{ba.loc['average rating', 'actual']:.3f} → {ba.loc['average rating', 'after A + B + C']:.3f}"),
+    ("D · revised-date message", f"ceiling {ceiling:,.0f} 1-star reviews a year; A/B test before counting it"),
+    ("R$", f"R${pa.gmv_on_time_brl / 1e3:,.0f}k GMV on time instead of late; R${pa.late_freight_brl / 1e3:,.1f}k freight paid on late deliveries; "
+     f"repeat GMV kept only R${rep_gmv['point']:,.0f} (≤ R${rep_gmv['upper (95% CI)']:,.0f})"),
+], columns=["question", "answer"])
+with pd.option_context("display.max_colwidth", 170):
+    display(findings)'''),
+    ("md", """\
+**Next — Sunday:** final README, project-level interview Q&A, a fresh-clone rebuild check and the results post.
+The ranked recommendations are in [`reports/recommendations.md`](../reports/recommendations.md)."""),
+]
+
+
 def build(cells, path: Path) -> None:
     nb = nbf.v4.new_notebook()
     nb.cells = [nbf.v4.new_markdown_cell(s) if k == "md" else nbf.v4.new_code_cell(s)
@@ -1398,6 +1697,7 @@ NOTEBOOKS = {
     "03_sql_deep_dive.ipynb": NB03,
     "04_statistics.ipynb": NB04,
     "05_dashboard.ipynb": NB05,
+    "06_impact.ipynb": NB06,
 }
 
 if __name__ == "__main__":
